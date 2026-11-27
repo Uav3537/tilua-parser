@@ -3671,6 +3671,7 @@ class TypeAnalyzer {
                 return
 
             case "WhileStatement": {
+                this.checkAlwaysTruthy(stmt.condition)
                 const condType = this.infer(stmt.condition, env)
                 const { whenTrue, whenFalse } = this.narrowFromCondition(stmt.condition, env)
                 const breaks = this.withBreakScope(() => this.visitBlock(stmt.body, whenTrue), stmt.label)
@@ -3685,6 +3686,7 @@ class TypeAnalyzer {
                 // `repeat` runs its body at least once and its condition sees
                 // the body's bindings, so the state after the loop is the
                 // body's end state with the `until` condition holding.
+                this.checkAlwaysTruthy(stmt.condition)
                 const bodyEnv = forkEnv(env)
                 const breaks = this.withBreakScope(() => {
                     this.visitBlock(stmt.body, bodyEnv)
@@ -4143,6 +4145,7 @@ class TypeAnalyzer {
         const fallThrough: FlowEnv[] = []
 
         for (const clause of stmt.clauses) {
+            this.checkAlwaysTruthy(clause.condition)
             this.infer(clause.condition, elseEnv)
             const { whenTrue, whenFalse } = this.narrowFromCondition(clause.condition, elseEnv)
             const branchEnv = forkEnv(whenTrue)
@@ -7136,6 +7139,7 @@ class TypeAnalyzer {
                 return this.readonlyListsUnlessAsked(this.inferAsConst(expr.expression, env), this.expectedTypeOf.get(expr))
 
             case "UnaryExpression": {
+                if (expr.operator === "not") this.checkAlwaysTruthy(expr.argument)
                 const arg = this.infer(expr.argument, env)
                 switch (expr.operator) {
                     case "not": return booleanType
@@ -7165,6 +7169,7 @@ class TypeAnalyzer {
 
             case "BinaryExpression": {
                 const op = expr.operator
+                if (op === "and" || op === "or") this.checkAlwaysTruthy(expr.left)
                 if (op === "and") {
                     this.infer(expr.left, env)
                     const { whenTrue } = this.narrowFromCondition(expr.left, env)
@@ -7317,6 +7322,7 @@ class TypeAnalyzer {
                 const branches: Type[] = []
                 let elseEnv = env
                 for (const c of expr.clauses) {
+                    this.checkAlwaysTruthy(c.condition)
                     this.infer(c.condition, elseEnv)
                     const { whenTrue, whenFalse } = this.narrowFromCondition(c.condition, elseEnv)
                     branches.push(this.infer(c.body, whenTrue))
@@ -9481,6 +9487,40 @@ class TypeAnalyzer {
             default: return undefined
         }
     }
+
+    /** A test written as a value that can never be `nil` or `false` — a
+     *  table, an array, a function, a class, a string or a number (`0` and
+     *  `""` included: only `nil` and `false` are falsy in Lua). The test
+     *  always passes, so whatever it guards is not what was meant:
+     *  `while ([])` never stops, `if ({})` always runs, `x or {}` written
+     *  the wrong way round never reads `x`. An error, as TypeScript makes
+     *  `if ({})` one. */
+    private checkAlwaysTruthy(condition: Expression): void {
+        if (!this.emitDiagnostics || this.alwaysTruthyReported.has(condition)) return
+        let inner: Expression = condition
+        while (inner.type === "ParenthesizedExpression") inner = inner.expression
+        const what = ((): string | undefined => {
+            switch (inner.type) {
+                case "TableExpression": return "An object literal"
+                case "ArrayExpression": return "An array literal"
+                case "FunctionExpression": return "A function"
+                case "ClassExpression": return "A class"
+                case "StringLiteral":
+                case "InterpolatedStringExpression": return "A string, even an empty one,"
+                case "NumberLiteral": return "A number, even 0,"
+                default: return undefined
+            }
+        })()
+        if (!what) return
+        this.alwaysTruthyReported.add(condition)
+        this.diagnostics.push({
+            node: condition,
+            message: `${what} is always truthy: this test always passes. Only 'nil' and 'false' are falsy` +
+                (inner.type === "NumberLiteral" ? "; write 'true' for a loop that runs until it breaks" : ""),
+        })
+    }
+
+    private readonly alwaysTruthyReported = new WeakSet<Expression>()
 
     /** A warning, not an error: the program means something, only not what
      *  was meant. */

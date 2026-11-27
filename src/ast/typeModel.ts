@@ -1683,6 +1683,13 @@ export function narrowTo(t: Type, filter: Type): Type {
         if (m.kind === "any") { kept.push(filter); continue }
         if (isAssignable(m, filter)) kept.push(m)
         else if (isAssignable(filter, m)) kept.push(filter)
+        // A union filter that neither side covers whole narrows member by
+        // member: `Instance` narrowed by `Folder | nil` is `Folder`, the part
+        // of the filter it holds, not nothing.
+        else if (filter.kind === "union") {
+            const part = union(filter.types.map(f => narrowTo(m, f)))
+            if (part.kind !== "never") kept.push(part)
+        }
         // A parameter is one value not known yet: `typeof v == "array"` on a
         // `T` says it is a `T` that is a list, `T & unknown[]`, as in
         // TypeScript — unless its constraint rules that out.

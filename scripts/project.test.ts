@@ -1378,6 +1378,29 @@ const rel = (path: string | undefined): string | undefined =>
         [],
     ])
 
+    // A test written as a table, a function, a string or a number always
+    // passes: only nil and false are falsy.
+    const truthy = (what: string) => `${what} is always truthy: this test always passes. Only 'nil' and 'false' are falsy`
+    check("condition: a value that is always truthy", [
+        analyze("while ([]) { break }").errors,
+        analyze("if ({}) { print(1) }").errors,
+        analyze("repeat { } until ({ a: 1 })").errors,
+        analyze("const x = (() => 1) ? 1 : 2").errors,
+        analyze("const x = not \"\"").errors,
+        analyze("const x = [] or 1").errors,
+        analyze("while (0) { break }").errors,
+        analyze("const t: number[] | nil = nil\nconst x = t or []\nwhile (true) { break }\nif (t) { print(t) }").errors,
+    ], [
+        [truthy("An array literal")],
+        [truthy("An object literal")],
+        [truthy("An object literal")],
+        [truthy("A function")],
+        [truthy("A string, even an empty one,")],
+        [truthy("An array literal")],
+        [truthy("A number, even 0,") + "; write 'true' for a loop that runs until it breaks"],
+        [],
+    ])
+
     // A type parameter written in two places is pinned down by the first
     // argument, and an argument that disagrees is reported rather than
     // widening it away — while one `...rest: T[]` gathers all of its own.
@@ -5904,6 +5927,21 @@ function g() {
         errorsOf("declare m: { [string]: { [string]: number } }\nconst a: { [string]: number } = m[\"k\"] ?? {}"),
         errorsOf("declare m: { [string]: number[] }\nconst a: string[] = m[\"k\"] ?? []"),
     ], [[], [], ["Type 'number[] | string[]' is not assignable to 'string[]'"]])
+    // `Base | nil` assigned a `Sub | nil` holds a `Sub` or nil, not only nil:
+    // neither union covers the other's `Base`/`Sub | nil` whole.
+    check("assignment: a narrower member and nil narrow the declared union", [
+        errorsOf([
+            "type Base = { Parent: Base | nil }",
+            "type Sub = { Parent: Base | nil, Kind: \"sub\" }",
+            "declare find: () => Sub | nil",
+            "let x: Base | nil = nil",
+            "function f() {",
+            "    x = find()",
+            "    if (x) x.Parent = nil",
+            "    const k: \"sub\" | nil = x?.Kind",
+            "}",
+        ].join("\n")),
+    ], [[]])
     check("=> void: a function wanted for what it does may give something back", [
         errorsOf("declare defer: () => thread\nconst f: () => void = () => defer()"),
         errorsOf("declare each: (f: (n: number) => void) => void\neach((n) => n + 1)"),
