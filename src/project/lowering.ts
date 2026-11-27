@@ -90,11 +90,14 @@ export interface LoweringPlugin {
     entryExports?(entry: EntryExports): EntryExportsLowering | undefined
 
     /** With `"output": "files"`, where the files end up in the host and how
-     *  they reach each other there. Asked once a build, last library loaded
-     *  first; the first answer is taken. Without one, the files are where
-     *  they are written and require each other by their paths from one
-     *  another, as Luau reads them. A host that puts the output somewhere
-     *  else — Roblox, through a Rojo project — answers here. */
+     *  they reach each other there. Asked once a build, in the order the
+     *  libraries load — a library's dependencies before it — each told what
+     *  the ones before it answered (`layout.base`), so one can build on
+     *  another's: add to its prelude, write a file beside its own. The last
+     *  answer is taken; `undefined` keeps the one before. Without any, the
+     *  files are where they are written and require each other by their
+     *  paths from one another, as Luau reads them. A host that puts the
+     *  output somewhere else — Roblox, through a Rojo project — answers here. */
     files?(layout: FilesLayout): FilesAnswer | undefined
 
     /** What the Lua the output runs on can write beyond Lua 5.1's syntax.
@@ -237,6 +240,11 @@ export interface FilesLayout extends PluginContext {
     readonly files: readonly string[]
     /** Where the runtime would go, absolute: `_tilua.luau` in `outDir`. */
     readonly runtime: string
+    /** What the libraries asked before this one answered: the answer to
+     *  build on, or `undefined` when none has. One that builds on it keeps
+     *  what it does not change — `{ ...base, prelude(file) { ... } }` — and
+     *  calls what it changes, so the libraries after it see both. */
+    readonly base?: FilesAnswer
 }
 
 export interface FilesAnswer {
@@ -254,6 +262,9 @@ export interface FilesAnswer {
     readonly runtime?: string
     /** Luau run first in `file`, before it requires anything. */
     prelude?(file: string): string | undefined
+    /** Luau run first in the runtime — the file every other requires —
+     *  before anything of the runtime's own. */
+    runtimePrelude?(): string | undefined
     /** Is `file` a script the host runs, rather than a module a `require`
      *  loads? Nothing may import one, and what it returns is not typed. */
     script?(file: string): boolean
