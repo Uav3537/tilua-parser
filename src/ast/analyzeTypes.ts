@@ -565,6 +565,50 @@ function mergeShapes(shapes: readonly SpreadShape[]): SpreadShape {
     return { properties, indexer, mayBeMissing: shapes.some(s => s.mayBeMissing) }
 }
 
+/** Expressions that are not literals as written but give a fresh literal
+ *  type all the same, which widens where a written literal would:
+ *  `1 + 2`, folded to `3`, and a reference to a `const` whose initializer
+ *  was fresh (`const N = 3`, then `let n = N` is a `number`, as in
+ *  TypeScript). Keyed by node, so each analysis only adds to it. */
+const freshLiterals = new WeakSet<Expression>()
+
+/** How many values a folded operation may have before it is a plain
+ *  `number` or `string`: `(1 | 2) + (3 | 4)` is four, and a chain of them
+ *  grows fast. */
+const MAX_FOLDED = 25
+
+/** `a op b` on two numbers as Luau computes it, or undefined where the
+ *  result is not a literal worth keeping (NaN, an infinity, a power that is
+ *  not a whole number). Both runtimes are IEEE doubles, so `+ - * /` agree
+ *  bit for bit; `//`, `%` and `^` are Lua's, not JavaScript's. */
+function foldNumbers(op: string, a: number, b: number): number | undefined {
+    let r: number
+    switch (op) {
+        case "+": r = a + b; break
+        case "-": r = a - b; break
+        case "*": r = a * b; break
+        case "/": r = a / b; break
+        case "//": r = Math.floor(a / b); break
+        // Lua's `%` takes the sign of the divisor: `-1 % 3` is 2.
+        case "%": r = a - Math.floor(a / b) * b; break
+        case "^":
+            // Only where the answer is exact: whole numbers to a whole power.
+            if (!Number.isInteger(a) || !Number.isInteger(b) || b < 0) return undefined
+            r = Math.pow(a, b)
+            if (!Number.isSafeInteger(r)) return undefined
+            break
+        default: return undefined
+    }
+    if (!Number.isFinite(r)) return undefined
+    return r === 0 ? 0 : r // no `-0` literal
+}
+
+/** A number as Lua writes it into a string: only whole numbers small enough
+ *  that every runtime (Lua 5.1's `%.14g` included) writes all their digits. */
+function numberAsText(n: number): string | undefined {
+    return Number.isInteger(n) && Math.abs(n) < 1e14 ? String(n) : undefined
+}
+
 /** Is this initialiser a *fresh* literal — one whose literal type should widen
  *  when it lands in a mutable binding? TypeScript widens `let n = 1` to
  *  `number` because `1` is a fresh literal expression, but leaves
@@ -572,6 +616,7 @@ function mergeShapes(shapes: readonly SpreadShape[]): SpreadShape {
  *  literal expression (or a container of them) keeps its type verbatim. */
 function isFreshLiteralExpr(e: Expression | undefined): boolean {
     if (!e) return false
+    if (freshLiterals.has(e)) return true
     switch (e.type) {
         case "NumberLiteral":
         case "StringLiteral":
@@ -615,6 +660,7 @@ function overloadTier(f: FunctionType): number {
  *  widens where it is stored (see `widenUnlessAsked`). A table or array
  *  literal has widened its own already, and keeps what it read. */
 function writesLiteral(e: Expression): boolean {
+    if (freshLiterals.has(e)) return true
     switch (e.type) {
         case "NumberLiteral":
         case "StringLiteral":
@@ -971,6 +1017,15 @@ function unwrapParens(e: Expression): Expression {
 function memberLabel(label: string | undefined, key: string | number | undefined): string | undefined {
     if (label === undefined || key === undefined) return undefined
     return typeof key === "number" ? `${label}[${key}]` : `${label}.${key}`
+}
+
+/** The number `-n` written as one, `-1` or `-(1.5)`; else undefined. */
+function negatedLiteral(e: Expression): number | undefined {
+    while (e.type === "ParenthesizedExpression") e = e.expression
+    if (e.type !== "UnaryExpression" || e.operator !== "-") return undefined
+    let arg = e.argument
+    while (arg.type === "ParenthesizedExpression") arg = arg.expression
+    return arg.type === "NumberLiteral" ? -arg.value : undefined
 }
 
 function expressionLabel(e: Expression, depth = 0): string | undefined {
@@ -3479,11 +3534,21 @@ class TypeAnalyzer {
                 // TypeScript: `let n = 1` is `number`, but `let s = shape`
                 // keeps whatever `shape` was narrowed to rather than
                 // widening its literal members back out.
+                // A literal worked out rather than written — `1 + 2`, or a
+                // `const` holding one — is kept whole by a `const`, as a
+                // union `c ? 1 : 2` is: `const` widens only a written one.
+                const computed = source !== undefined && freshLiterals.has(unwrapParens(source))
                 const mode: BindMode = this.initIsAsConst(source) ? "asconst"
                     : stmt.kind === "let" && source && this.widensInLet.has(unwrapParens(source)) ? "widen"
                     : !isFreshLiteralExpr(source) ? "keep"
-                    : stmt.kind === "const" ? "const" : "widen"
+                    : stmt.kind === "const" ? (computed ? "keep" : "const") : "widen"
                 this.bindPattern(target, inferred, env, mode, source && expressionLabel(source))
+                // `const N = 3` holds a fresh literal: read, it widens as the
+                // `3` would (`let n = N` is a `number`). `as const` keeps it.
+                if (stmt.kind === "const" && (mode === "const" || computed) && target.type === "IdentifierPattern") {
+                    const id = this.bindingIdByName(target.name, target)
+                    if (id !== undefined) this.wideningConsts.add(id)
+                }
                 // `let x: number` holds nothing until it is assigned, and a
                 // `number` cannot be nothing: reading it first is an error,
                 // as in TypeScript. A type that admits `nil` can be read.
@@ -4021,6 +4086,8 @@ class TypeAnalyzer {
     /** Calls that gave back a type parameter read from a literal —
      *  `identity("x")` — which a `let` widens, as it would the literal. */
     private readonly widensInLet = new WeakSet<Expression>()
+    /** `const`s whose initializer was a fresh literal (see `freshLiterals`). */
+    private readonly wideningConsts = new Set<BindingId>()
 
     /** Callbacks whose return a call reads a type parameter from — see
      *  `applyContext` — and, while one is walked, whether it is one. */
@@ -6715,8 +6782,23 @@ class TypeAnalyzer {
             ? keys.find(k => k.kind === "literal" && typeof k.value === "number"
                 && !(Number.isInteger(k.value) && k.value >= 1 && k.value <= fixed.elements.length))
             : undefined
+        // A list's positions are whole numbers from 1: a number known to be
+        // none of them — 0, below 0, or with a fraction — reads and writes
+        // nothing any list sees (`#`, `for ... of`, JSON). Only when every
+        // number the key may be is one; a record keyed by number is a table,
+        // where `t[0]` is an ordinary key.
+        const position = (k: Type): number | undefined =>
+            k.kind === "literal" && typeof k.value === "number" ? k.value : undefined
+        // `-1` is a `number` to the checker, not a literal: written so, it is
+        // still a number known here.
+        const negated = node.type === "IndexExpression" ? negatedLiteral(node.index) : undefined
+        const positions = negated !== undefined ? [negated] : keys.map(position)
+        const invalid = positions.length > 0 && positions.every(p => p !== undefined && !(Number.isInteger(p) && p >= 1))
+            && listOnly(withoutNil(this.expand(object)))
         if (outside && fixed.kind === "tuple") {
             message = `Tuple type '${shown}' of length '${fixed.elements.length}' has no element at index '${briefType(outside)}'`
+        } else if (invalid) {
+            message = this.badPosition(node, positions as number[])
         } else if (names.some(name => name !== undefined) && listOnly(withoutNil(this.expand(object)))) {
             message = `Type '${briefType(index)}' cannot be used to index type '${shown}'`
         } else if (others.length && this.cannotIndex(object, others)) {
@@ -6733,6 +6815,29 @@ class TypeAnalyzer {
         this.badIndexReported.add(node)
         this.diagnostics.push({ node, message })
         return true
+    }
+
+    /** What is said of a list indexed at `positions`, none of which is one of
+     *  its places: where it starts, where it ends, or that it has no
+     *  fractions — whichever the mistake looks like. */
+    private badPosition(node: Expression, positions: readonly number[]): string {
+        const unique = [...new Set(positions)]
+        const rule = "indexes are whole numbers from 1"
+        if (unique.length > 1) return `None of ${unique.join(" | ")} is an index of an array: ${rule}`
+        const p = unique[0]
+        const list = node.type === "IndexExpression" ? expressionLabel(node.object) : undefined
+        if (p === 0) {
+            // The index as written, `a[FIRST]` for a `const FIRST = 0`.
+            const written = node.type === "IndexExpression" ? expressionLabel(node.index) ?? "0" : "0"
+            return list === undefined
+                ? `Arrays start at 1: index 0 is never an element. The first one is at 1`
+                : `Arrays start at 1: '${list}[${written}]'${written === "0" ? "" : " (0)"} is never an element. The first one is '${list}[1]'`
+        }
+        if (Number.isInteger(p)) {
+            return `An array has no element at '${p}': ${rule}.`
+                + (list === undefined ? " The last one is at its length, '#'" : ` The last one is '${list}[#${list}]'`)
+        }
+        return `'${p}' cannot be an index of an array: ${rule}`
     }
 
     /** Can one of `keys` (string literals aside) not index some part of
@@ -7047,6 +7152,7 @@ class TypeAnalyzer {
                 if (unassigned && isPossiblyTruthy(unassigned)) this.reportUnassigned(expr)
                 const t = this.currentType(id, env)
                 this.narrowedTypeOf.set(expr, t)
+                if (this.wideningConsts.has(id)) freshLiterals.add(expr)
                 return t
             }
 
@@ -7147,7 +7253,10 @@ class TypeAnalyzer {
                         const answered = this.operatorResult(expr, "-", arg, undefined)
                         if (answered) return answered
                         this.checkOperands(expr, "-", arg)
-                        return this.arithmeticOn([arg])
+                        // `-1`, `-N`: the number negated, when it is known.
+                        const folded = this.foldOperator("-", literal(0), arg, false)
+                        if (folded) freshLiterals.add(expr)
+                        return folded ?? this.arithmeticOn([arg])
                     }
                     case "#": {
                         const answered = this.operatorResult(expr, "#", arg, undefined)
@@ -7226,10 +7335,16 @@ class TypeAnalyzer {
                             return answered
                         }
                         const joined = this.joinOf(expr, l, r)
-                        if (joined) return joined
+                        if (joined) {
+                            const text = this.joins.get(expr) === "concat" ? this.foldOperator(op, l, r, true) : undefined
+                            if (text) freshLiterals.add(expr)
+                            return text ?? joined
+                        }
                         this.joins.delete(expr)
                         this.checkOperands(expr, op, l, r)
-                        return this.arithmeticOn([l, r])
+                        const sum = this.foldOperator(op, l, r, false)
+                        if (sum) freshLiterals.add(expr)
+                        return sum ?? this.arithmeticOn([l, r])
                     }
                     case "<": case ">": case "<=": case ">=":
                         if (!this.checkComparison(expr, op, l, r)) this.checkOperands(expr, op, l, r)
@@ -7243,7 +7358,9 @@ class TypeAnalyzer {
                         const answered = this.operatorResult(expr, op, l, r)
                         if (answered) return answered
                         this.checkOperands(expr, op, l, r)
-                        return this.arithmeticOn([l, r])
+                        const folded = this.foldOperator(op, l, r, false)
+                        if (folded) freshLiterals.add(expr)
+                        return folded ?? this.arithmeticOn([l, r])
                     }
                 }
                 return union([l, r])
@@ -9428,6 +9545,58 @@ class TypeAnalyzer {
      *  operand is `any`, which may be a value with metamethods of its own.
      *  `(a.Position - b.Position).Magnitude` on an `a` nothing typed is a
      *  `Vector3` as far as anyone knows, not a number with no `Magnitude`. */
+    /** The literals `t` may be, if it is only literals of `base`: `3`,
+     *  `"a" | "b"`. */
+    private literalsOf(t: Type, base: "number" | "string"): (number | string)[] | undefined {
+        const x = this.expand(t)
+        const members = x.kind === "union" ? x.types.map(m => this.expand(m)) : [x]
+        const values: (number | string)[] = []
+        for (const m of members) {
+            if (m.kind !== "literal" || m.base !== base) return undefined
+            values.push(m.value as number | string)
+        }
+        return values.length ? values : undefined
+    }
+
+    /** `l op r` worked out where both sides are known values: `1 + 2` is
+     *  `3`, `"a" + "b"` is `"ab"`, `(1 | 2) * 10` is `10 | 20`. Undefined
+     *  where a side is not only literals, or an answer is not one to keep
+     *  (see `foldNumbers`, `numberAsText`) — the type is then the plain
+     *  `number` or `string` it was. */
+    private foldOperator(op: string, l: Type, r: Type, join: boolean): Type | undefined {
+        const pairs = (a: readonly (number | string)[], b: readonly (number | string)[]) =>
+            a.length * b.length <= MAX_FOLDED ? a.flatMap(x => b.map(y => [x, y] as const)) : undefined
+        const results: Type[] = []
+        if (join) {
+            // `"a" + "b"`, `"#" + 1`: a string joined with a string or a
+            // whole number. Either side may be the number, not both.
+            const text = (t: Type): string[] | undefined => {
+                const strings = this.literalsOf(t, "string")
+                if (strings) return strings as string[]
+                const numbers = this.literalsOf(t, "number")
+                if (!numbers) return undefined
+                const written = numbers.map(n => numberAsText(n as number))
+                return written.every(w => w !== undefined) ? written as string[] : undefined
+            }
+            if (!this.literalsOf(l, "string") && !this.literalsOf(r, "string")) return undefined
+            const a = text(l), b = text(r)
+            const all = a && b && pairs(a, b)
+            if (!all) return undefined
+            for (const [x, y] of all) results.push(literal(`${x}${y}`))
+            return union(results)
+        }
+        const a = this.literalsOf(l, "number"), b = this.literalsOf(r, "number")
+        const all = a && b && pairs(a, b)
+        if (!all) return undefined
+        for (const [x, y] of all) {
+            const value = foldNumbers(op, x as number, y as number)
+            if (value === undefined) return undefined
+            results.push(literal(value))
+        }
+        const folded = union(results)
+        return folded.kind === "union" && folded.types.length > MAX_FOLDED ? undefined : folded
+    }
+
     private arithmeticOn(operands: readonly Type[]): Type {
         return operands.some(t => this.expand(t).kind === "any") ? anyType : numberType
     }

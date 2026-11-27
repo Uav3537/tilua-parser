@@ -1,11 +1,11 @@
 base: { a: number, b: number }
-computed: { dynamic: boolean, [string]: boolean }
+computed: { dynamic: boolean, dynamic2: boolean }
 dmg: number
 extended: { a: number, b: number, c: number }
 key: "dynamic"
 nested: { onHit: (dmg: number) => number, position: { x: number, y: number }, tags: string[] }
 point: { x: number, y: number }
-shorthand: { x: 10, y: 20 }
+shorthand: { x: number, y: number }
 stringKeys: { "data-id": number, order: string }
 x: 10
 y: 20
