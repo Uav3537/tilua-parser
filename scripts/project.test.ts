@@ -3518,7 +3518,7 @@ function g() {
     ].join("\n"))
     check("arrows: a parenthesized expression is still one",
         [unchanged.errors, unchanged.bindings.sum, unchanged.bindings.called, unchanged.bindings.method],
-        [[], "number", "number", "number"])
+        [[], "9", "number", "number"])
 }
 
 // --- branded types -----------------------------------------------------
@@ -5305,12 +5305,12 @@ function g() {
         check("+: a string on either side joins, two numbers add, and what only the values can say is asked of them", [
             typed.errors, typed.bindings.both, typed.bindings.left, typed.bindings.right, typed.bindings.sum,
             typed.bindings.loose, typed.bindings.either, typed.bindings.first, typed.joins,
-        ], [[], "string", "string", "string", "number", "any", "string | number", "string",
+        ], [[], "\"ab\"", "string", "string", "number", "any", "string | number", "\"3a\"",
             ["concat", "concat", "concat", "dynamic", "dynamic", "concat"]])
         check("+: '..' is not tilua's, and reads as the '+' it meant", [
             joins("const s = \"a\" .. \"b\"\nlet t = \"\"\nt ..= s\nconst xs = [1, 2]\nconst ys = [...xs]").errors,
             joins("const s = \"a\" .. \"b\"").bindings.s,
-        ], [["tilua writes '+', not '..' (1:15)", "tilua writes '+=', not '..=' (3:3)"], "string"])
+        ], [["tilua writes '+', not '..' (1:15)", "tilua writes '+=', not '..=' (3:3)"], "\"ab\""])
     }
     check("soundness: a compound assignment is the operator and the assignment", [
         errorsOf("let s = \"a\"\ns += 1"),
@@ -5715,7 +5715,7 @@ function g() {
         bindingOf("for (let r in { a: 1 }) {}", "r"),
         bindingOf("const of = 1\nconst r = of + 1", "r"),
         bindingOf("for (const of of [1]) { const r = of }", "r"),
-    ], ["number", "\"a\" | \"b\"", "number", "string", "string", "number", "number"])
+    ], ["number", "\"a\" | \"b\"", "number", "string", "string", "2", "number"])
     check("for ... in: an iterator, a pair, or not a table is reported, with what to write", [
         errorsOf("declare d: { [string]: number }\nfor (const [k, v] in pairs(d)) {}"),
         errorsOf("declare d: { [string]: number }\nfor (const k in pairs(d)) {}"),
@@ -5942,6 +5942,75 @@ function g() {
             "}",
         ].join("\n")),
     ], [[]])
+    // A list's places are whole numbers from 1: 0, below 0 or a fraction is
+    // none of them, read or written. A table keyed by number is not a list.
+    const rule = "indexes are whole numbers from 1"
+    check("index: an array has no element at 0, below 0 or between places", [
+        errorsOf("const a = [10, 20]\nprint(a[0])"),
+        errorsOf("const a: number[] = []\na[0] = 1"),
+        errorsOf("const a: number[] = []\nprint(a[-1])"),
+        errorsOf("const a: number[] = []\nprint(a[0.1])"),
+        errorsOf("const a: number[] = []\nconst FIRST = 0\nprint(a[FIRST])"),
+        errorsOf("const a: number[] = []\ndeclare i: 0 | 0.5\nprint(a[i])"),
+        errorsOf("declare o: { list: number[] }\nprint(o.list[0])"),
+        errorsOf("const p: [number, ...string[]] = [1]\nprint(p[0])"),
+    ], [
+        ["Arrays start at 1: 'a[0]' is never an element. The first one is 'a[1]'"],
+        ["Arrays start at 1: 'a[0]' is never an element. The first one is 'a[1]'"],
+        [`An array has no element at '-1': ${rule}. The last one is 'a[#a]'`],
+        [`'0.1' cannot be an index of an array: ${rule}`],
+        ["Arrays start at 1: 'a[FIRST]' (0) is never an element. The first one is 'a[1]'"],
+        [`None of 0 | 0.5 is an index of an array: ${rule}`],
+        ["Arrays start at 1: 'o.list[0]' is never an element. The first one is 'o.list[1]'"],
+        ["Arrays start at 1: 'p[0]' is never an element. The first one is 'p[1]'"],
+    ])
+    check("index: a table keyed by number, or a key that may be a place, is left alone", [
+        errorsOf("const t: { [number]: string } = {}\nt[0] = \"x\"\nprint(t[-1], t[0.5])"),
+        errorsOf("const a: number[] = []\ndeclare i: 0 | 1\nprint(a[i])"),
+        errorsOf("const a: number[] = []\ndeclare i: number\nprint(a[i], a[1], a[i - 1])"),
+        errorsOf("declare a: number[] | { [number]: string }\nprint(a[0])"),
+    ], [[], [], [], []])
+    // Known values worked out: `const` keeps the answer, `let` and a
+    // table field widen it as a written literal would.
+    const typeOf = (code: string, name: string): string => {
+        const program = parse(code)
+        const scopes = analyzeScopes(program)
+        const types = analyzeTypes(program, scopes, {})
+        for (const [id, t] of types.bindingType) if (scopes.bindings.get(id)?.name === name) return formatType(t)
+        return "?"
+    }
+    check("folding: numbers and strings known on both sides are worked out", [
+        typeOf("const n = 1 + 2", "n"),
+        typeOf("const n = (1 + 2) * 3 - 4 / 2", "n"),
+        typeOf("const n = -1 % 3", "n"),
+        typeOf("const n = 7 // 2", "n"),
+        typeOf("const n = 2 ^ 10", "n"),
+        typeOf("const n = -5", "n"),
+        typeOf("const B = 4\nconst n = B * 2", "n"),
+        typeOf("declare k: 1 | 2\nconst n = k * 10", "n"),
+        typeOf("const s = \"a\" + \"b\"", "s"),
+        typeOf("const s = \"#\" + 12", "s"),
+        typeOf("declare k: \"a\" | \"b\"\nconst s = \"get\" + k", "s"),
+    ], ["3", "7", "2", "3", "1024", "-5", "8", "10 | 20", "\"ab\"", "\"#12\"", "\"geta\" | \"getb\""])
+    check("folding: what is not a known, exact value stays a number or a string", [
+        typeOf("const n = 1 / 0", "n"),
+        typeOf("const n = 0 / 0", "n"),
+        typeOf("const n = 2 ^ 0.5", "n"),
+        typeOf("const n = 2 ^ -1", "n"),
+        typeOf("declare x: number\nconst n = x + 1", "n"),
+        typeOf("const s = \"a\" + 1.5", "s"),
+        typeOf("const s = \"a\" + 100000000000000", "s"),
+        typeOf("declare a: 1 | 2 | 3 | 4 | 5 | 6\ndeclare b: 1 | 2 | 3 | 4 | 5\nconst n = a * b * 7", "n"),
+    ], ["number", "number", "number", "number", "number", "string", "string", "number"])
+    check("folding: a worked-out or const literal widens where a written one would", [
+        errorsOf("let x = 1 + 2\nx = 10"),
+        errorsOf("const N = 3\nlet x = N\nx = 4"),
+        errorsOf("const B = 4\nconst M = B * 2\nlet cur = M\ncur = cur - 1"),
+        errorsOf("const N = 3\nconst o = { n: N }\no.n = 4"),
+        errorsOf("const N = 1 + 2\nconst o = { n: N }\no.n = 4"),
+        [typeOf("const N = 3 as const\nlet x = N", "x")],
+        errorsOf("const n: 3 = 1 + 2\nconst m: 4 = 1 + 2"),
+    ], [[], [], [], [], [], ["3"], ["Type '3' is not assignable to '4'"]])
     check("=> void: a function wanted for what it does may give something back", [
         errorsOf("declare defer: () => thread\nconst f: () => void = () => defer()"),
         errorsOf("declare each: (f: (n: number) => void) => void\neach((n) => n + 1)"),
