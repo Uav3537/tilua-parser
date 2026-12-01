@@ -1,6 +1,6 @@
 import type {
     BaseNode, Program, Block, Statement, Expression, TypeNode, TypeReference, MappedTypeNode,
-    Identifier, FunctionBody, FunctionSignature, FunctionParameter, BindingTarget, GenericTypeParameter, VariableDeclaration,
+    Identifier, FunctionBody, FunctionSignature, FunctionParameter, BindingTarget, IdentifierPattern, ImportStatement, GenericTypeParameter, VariableDeclaration,
     ObjectPattern, ArrayPattern, ObjectPatternProperty, ReturnStatement, AssignmentStatement, MemberExpression, IndexExpression,
     TableExpression, ArrayExpression, IfStatement, TypePredicateNode, DeclareClassStatement, DeclareStatement,
     ClassDeclaration, TypeAliasStatement, ExportTypeAliasStatement, ClassExpression, ClassLike, ClassMember,
@@ -35,6 +35,10 @@ export interface TypeDiagnostic {
      *  always comes out the same. An editor shows it as a warning, and it
      *  counts as no error. */
     severity?: "warning"
+    /** A change that answers it, for an editor to offer: `append` written
+     *  right after `node` — `.success` after a `pcall(f)` that is tested
+     *  as it is. */
+    fix?: { title: string; append: string }
 }
 
 /** One kind of value a type can hold at run time: what Luau's `type()` says
@@ -198,7 +202,9 @@ export interface ExportedType {
     readonly defaults?: readonly (Type | undefined)[]
 }
 
-/** What a module makes available to `import`. See `moduleExports`. */
+/** What a module makes available to `import`. Which names it has is read
+ *  from what the module says, and a name's type is worked out when an
+ *  importer first asks for it — see `analyzeModule`. */
 export interface ModuleExports {
     /** `export const` / `export let` / `export function` names. */
     readonly values: ReadonlyMap<string, Type>
@@ -206,9 +212,16 @@ export interface ModuleExports {
     readonly types: ReadonlyMap<string, ExportedType>
     /** `export default <expr>`. */
     readonly default?: Type
-    /** The module is still being analyzed further up an import cycle. Its
-     *  names read as `any`, and nothing about them is reported. */
-    readonly partial?: boolean
+}
+
+/** A module's types: what it exports, worked out as importers ask, and the
+ *  walk of the module itself, done once. */
+export interface TypedModule {
+    readonly exports: ModuleExports
+    /** Walk the module: every expression's type and every diagnostic. Done
+     *  the first time it is asked for — by this call, or by an importer
+     *  reading an export — and handed back the same after that. */
+    check(): TypeAnalysis
 }
 
 export interface AnalyzeTypesOptions {
@@ -225,10 +238,12 @@ export interface AnalyzeTypesOptions {
     /** Leave the standard library out: no `print`, no `string`, nothing but
      *  what `libs` declare. The config's `"noLib": true`. */
     noLib?: boolean
-    /** Resolve an `import`'s module path to what that module exports. Called
-     *  once per distinct path. Return `undefined` when there is no such module:
-     *  the import is reported and its names are `any`. Without this option
-     *  every import is `any` — a single file cannot know better. */
+    /** Resolve an `import`'s module path to what that module exports — its
+     *  `TypedModule`'s `exports`, which need not have been checked: asking
+     *  for a name does what it takes. Called once per distinct path, and
+     *  never asks for a type by itself. Return `undefined` when there is no
+     *  such module: the import is reported and its names are `any`. Without
+     *  this option every import is `any` — a single file cannot know better. */
     resolveModule?: (specifier: string) => ModuleExports | undefined
     /** Emit assignability diagnostics (default: true). */
     diagnostics?: boolean
@@ -239,17 +254,147 @@ export interface AnalyzeTypesOptions {
     reportUnknownTypes?: boolean
 }
 
+/** One file on its own, or a module whose imports are all checked first. */
 export function analyzeTypes(
     program: Program,
     scopes: ScopeAnalysis,
     options: AnalyzeTypesOptions = {},
 ): TypeAnalysis {
-    return new TypeAnalyzer(program, scopes, options).run()
+    return analyzeModule(program, scopes, options).check()
 }
 
-/** The exports of an analyzed module, in the shape another module's
- *  `resolveModule` returns. */
-export function moduleExports(
+/** A module, ready to be imported and to be checked. Nothing is worked out
+ *  yet.
+ *
+ *  An import reads a checked module's exports as its check left them. One
+ *  not checked yet — further up an import cycle, its check still running, or
+ *  not started — is read without checking it: the name is worked out from
+ *  its declaration on the spot, as a name used above its declaration in one
+ *  file is (`declaredAhead`) — its annotation, or its initializer or body —
+ *  and a type is the alias, expanded where it was written. So no module is
+ *  checked in the middle of another, and an import cycle needs no second
+ *  pass. Only a name whose type needs itself — `a` from `b`'s initializer,
+ *  `b` from `a`'s — is left `any`, as TypeScript leaves it. Check the
+ *  modules a module imports first, where there is no cycle, and it reads
+ *  them exactly. */
+export function analyzeModule(
+    program: Program,
+    scopes: ScopeAnalysis,
+    options: AnalyzeTypesOptions = {},
+): TypedModule {
+    const analyzer = new TypeAnalyzer(program, scopes, options)
+    let running = false
+    let analysis: TypeAnalysis | undefined
+    let finished: ModuleExports | undefined
+    const check = (): TypeAnalysis => {
+        if (analysis) return analysis
+        if (running) throw new Error("A module was asked to check itself while its check runs")
+        running = true
+        try {
+            analysis = analyzer.run()
+        } finally {
+            running = false
+        }
+        return analysis
+    }
+    const done = (): ModuleExports | undefined => analysis && (finished ??= finalExports(program, scopes, analysis, s => analyzer.moduleFor(s)))
+    // Which names there are, read once. `export *` between two modules
+    // reaches this one again while it is being read: nothing more to add.
+    let early: AheadExports | undefined
+    let reading = false
+    const ahead = (): AheadExports => {
+        if (early) return early
+        if (reading) return { values: new Map(), types: new Map() }
+        reading = true
+        try {
+            return (early = analyzer.aheadExports())
+        } finally {
+            reading = false
+        }
+    }
+    const table = <V>(of: (exports: ModuleExports) => ReadonlyMap<string, V>, names: (a: AheadExports) => ReadonlyMap<string, () => V | undefined>) =>
+        new ExportTable<V>(() => { const d = done(); return d && of(d) }, () => names(ahead()))
+    return {
+        exports: {
+            values: table(e => e.values, a => a.values),
+            types: table(e => e.types, a => a.types),
+            get default(): Type | undefined {
+                const d = done()
+                return d ? d.default : ahead().default?.()
+            },
+        },
+        check,
+    }
+}
+
+/** Each name a module exports, and how to read it before the module is
+ *  checked. */
+interface AheadExports {
+    readonly values: ReadonlyMap<string, () => Type | undefined>
+    readonly types: ReadonlyMap<string, () => ExportedType | undefined>
+    readonly default?: () => Type | undefined
+}
+
+/** One of a module's export tables. Once the module is checked it is the
+ *  finished table; before then its names are what the module says, each read
+ *  from its declaration (`AheadExports`). A `Map`, so that whatever walks
+ *  exports (`exportsFingerprint`) walks this too. */
+class ExportTable<V> extends Map<string, V> {
+    constructor(
+        private readonly finished: () => ReadonlyMap<string, V> | undefined,
+        private readonly ahead: () => ReadonlyMap<string, () => V | undefined>,
+    ) {
+        super()
+    }
+
+    private names(): ReadonlyMap<string, unknown> {
+        return this.finished() ?? this.ahead()
+    }
+
+    override get(name: string): V | undefined {
+        const finished = this.finished()
+        if (finished) return finished.get(name)
+        return this.ahead().get(name)?.()
+    }
+
+    override has(name: string): boolean {
+        return this.names().has(name)
+    }
+
+    override get size(): number {
+        return this.names().size
+    }
+
+    override keys(): ReturnType<Map<string, V>["keys"]> {
+        return new Map([...this.names().keys()].map(k => [k, undefined] as const)).keys()
+    }
+
+    private present(): [string, V][] {
+        return [...this.names().keys()].flatMap((name): [string, V][] => {
+            const value = this.get(name)
+            return value === undefined ? [] : [[name, value]]
+        })
+    }
+
+    override entries(): ReturnType<Map<string, V>["entries"]> {
+        return new Map(this.present()).entries()
+    }
+
+    override values(): ReturnType<Map<string, V>["values"]> {
+        return new Map(this.present()).values()
+    }
+
+    override forEach(callback: (value: V, key: string, map: Map<string, V>) => void, thisArg?: unknown): void {
+        for (const [name, value] of this.present()) callback.call(thisArg, value, name, this)
+    }
+
+    override [Symbol.iterator](): ReturnType<Map<string, V>[typeof Symbol.iterator]> {
+        return this.entries()
+    }
+}
+
+/** The exports of a checked module. */
+function finalExports(
     program: Program,
     scopes: ScopeAnalysis,
     types: TypeAnalysis,
@@ -272,7 +417,7 @@ export function moduleExports(
     }
     const reexport = (from: ModuleExports | undefined, name: string, as: string, typeOnly = false): void => {
         // A module up an import cycle, or missing: nothing reliable to copy.
-        if (!from || from.partial) {
+        if (!from) {
             if (!typeOnly) setValue(as, anyType)
             return
         }
@@ -375,7 +520,7 @@ export function moduleExports(
     // default is never part of it.
     for (const specifier of stars) {
         const from = resolveModule?.(specifier)
-        if (!from || from.partial) continue
+        if (!from) continue
         for (const [name, type] of from.values) if (!values.has(name)) values.set(name, type)
         for (const [name, type] of from.types) if (!exportedTypes.has(name)) exportedTypes.set(name, type)
     }
@@ -944,15 +1089,15 @@ interface AliasDef {
  *  `get` resolves it on first use. Everything else a `Map` does works as
  *  usual, so a caller cannot tell — except in what it costs. The public alias
  *  map is one, and so is `bindingType`, for the globals a library declares. */
-class LazyMap<K> extends Map<K, Type> {
-    private readonly pending = new Map<K, () => Type>()
+class LazyMap<K, V = Type> extends Map<K, V> {
+    private readonly pending = new Map<K, () => V>()
 
-    defer(name: K, resolve: () => Type): void {
+    defer(name: K, resolve: () => V): void {
         super.delete(name)
         this.pending.set(name, resolve)
     }
 
-    override get(name: K): Type | undefined {
+    override get(name: K): V | undefined {
         const resolved = super.get(name)
         if (resolved !== undefined) return resolved
         const resolve = this.pending.get(name)
@@ -967,7 +1112,7 @@ class LazyMap<K> extends Map<K, Type> {
         return super.has(name) || (this.pending?.has(name) ?? false)
     }
 
-    override set(name: K, type: Type): this {
+    override set(name: K, type: V): this {
         this.pending?.delete(name)
         return super.set(name, type)
     }
@@ -981,29 +1126,76 @@ class LazyMap<K> extends Map<K, Type> {
         return super.size + (this.pending?.size ?? 0)
     }
 
-    override keys(): ReturnType<Map<K, Type>["keys"]> {
-        return new Map([...super.keys(), ...(this.pending?.keys() ?? [])].map(k => [k, undefined as unknown as Type] as const)).keys()
+    override keys(): ReturnType<Map<K, V>["keys"]> {
+        return new Map([...super.keys(), ...(this.pending?.keys() ?? [])].map(k => [k, undefined as unknown as V] as const)).keys()
     }
 
-    private resolvedEntries(): [K, Type][] {
-        return [...this.keys()].map((name): [K, Type] => [name, this.get(name)!])
+    private resolvedEntries(): [K, V][] {
+        return [...this.keys()].map((name): [K, V] => [name, this.get(name)!])
     }
 
-    override entries(): ReturnType<Map<K, Type>["entries"]> {
+    override entries(): ReturnType<Map<K, V>["entries"]> {
         return new Map(this.resolvedEntries()).entries()
     }
 
-    override values(): ReturnType<Map<K, Type>["values"]> {
+    override values(): ReturnType<Map<K, V>["values"]> {
         return new Map(this.resolvedEntries()).values()
     }
 
-    override forEach(callback: (value: Type, key: K, map: Map<K, Type>) => void, thisArg?: unknown): void {
+    override forEach(callback: (value: V, key: K, map: Map<K, V>) => void, thisArg?: unknown): void {
         for (const [name, type] of this.entries()) callback.call(thisArg, type, name, this)
     }
 
-    override [Symbol.iterator](): ReturnType<Map<K, Type>[typeof Symbol.iterator]> {
+    override [Symbol.iterator](): ReturnType<Map<K, V>[typeof Symbol.iterator]> {
         return this.entries()
     }
+}
+
+/** Every name a binding target introduces. */
+function identifierPatterns(target: BindingTarget): IdentifierPattern[] {
+    switch (target.type) {
+        case "IdentifierPattern": return [target]
+        case "ObjectPattern":
+            return [...target.properties.flatMap(p => identifierPatterns(p.value)), ...(target.rest ? identifierPatterns(target.rest) : [])]
+        case "ArrayPattern":
+            return [
+                ...target.elements.flatMap(e => (e ? identifierPatterns(e.value) : [])),
+                ...(target.rest ? identifierPatterns(target.rest) : []),
+            ]
+        default: return []
+    }
+}
+
+/** Does `body` read what `subject` reads — the same name, or the same
+ *  field of the same name? `if (cb) { cb() }` guards a call, as TypeScript
+ *  lets it. */
+function usesAgain(body: Block, subject: Identifier | MemberExpression): boolean {
+    const path = (e: Expression): string | undefined => {
+        const inner = unwrapParens(e)
+        if (inner.type === "Identifier") return inner.name
+        if (inner.type === "MemberExpression") {
+            const object = path(inner.object)
+            return object === undefined ? undefined : `${object}.${inner.property.name}`
+        }
+        return undefined
+    }
+    const wanted = path(subject)
+    if (wanted === undefined) return true
+    let found = false
+    const walk = (value: unknown): void => {
+        if (found || !value || typeof value !== "object") return
+        if (Array.isArray(value)) { value.forEach(walk); return }
+        const node = value as { type?: unknown }
+        if ((node.type === "Identifier" || node.type === "MemberExpression") && path(node as Expression) === wanted) {
+            found = true
+            return
+        }
+        for (const [key, child] of Object.entries(value)) {
+            if (key !== "line" && key !== "column") walk(child)
+        }
+    }
+    walk(body)
+    return found
 }
 
 function unwrapParens(e: Expression): Expression {
@@ -1115,7 +1307,9 @@ class TypeAnalyzer {
     /** Put on every ref to one of `aliasDefs`, so a module that imports the
      *  type expands the ref here rather than by its name there. */
     private readonly origin: TypeOrigin = {
-        expand: t => this.expand(t),
+        // Another module expands a ref it was handed by asking here, in this
+        // module's context.
+        expand: t => this.inContext(() => this.expand(t)),
         variances: name => this.aliasDefs.get(name)?.params.map(p => p.variance),
     }
     /** See `resolveClass`. Shared with other analyses over the same libraries
@@ -1160,7 +1354,7 @@ class TypeAnalyzer {
     private readonly resolvingAliases = new Set<string>()
     private readonly diagnostics: TypeDiagnostic[] = []
     /** `import`ed type names, from `resolveModule`. */
-    private readonly importedTypes = new Map<string, ExportedType>()
+    private readonly importedTypes = new LazyMap<string, ExportedType>()
     /** `resolveModule` results, one lookup per module path. */
     private readonly resolvedModules = new Map<string, ModuleExports | undefined>()
     private emitDiagnostics: boolean
@@ -1179,7 +1373,16 @@ class TypeAnalyzer {
         this.libs = options.noLib ? options.libs ?? [] : [standardLibrary(), ...options.libs ?? []]
     }
 
-    run(): TypeAnalysis {
+    private prepared = false
+
+    /** Everything this module knows before its walk: its type names, its
+     *  libraries', the names it imports — what each import is, the module it
+     *  comes from says when first asked — and its aliases. Another module
+     *  may ask this one for an export (see `aheadExports`) once this is done,
+     *  checked or not. */
+    private prepare(): void {
+        if (this.prepared) return
+        this.prepared = true
         // A definitions file's classes resolve to the same types for every
         // file checked against it, so long as this one does not give any of
         // its names a meaning of its own. When it does not, they are resolved
@@ -1205,15 +1408,16 @@ class TypeAnalyzer {
         if (!this.options.noLib) this.harvestMetatables(standardLibrary().body, { origin: "language" })
         ;(this.options.libs ?? []).forEach((lib, i) => this.harvestMetatables(lib.body, { origin: "library", library: i }))
         this.harvestMetatables(this.program.body, { origin: "program" })
+        this.indexDeclarations()
         // Imported type names must be known before any annotation resolves.
+        // What they are is read when one is first used: until then no other
+        // module is asked anything.
         this.registerImportedTypes()
-        this.resolveAllAliases()
         // A `declare` in the program itself seeds a global type too, and wins
         // over a lib's declaration of the same name. Its type may name the
-        // file's imports and aliases, so it is read after them — and one that
-        // needs a value's type (`declare r: typeof x`) when first used.
+        // file's imports and aliases, so it is read when first used — and one
+        // that needs a value's type (`declare r: typeof x`) later still.
         this.harvestDeclares(this.program.body, true)
-        this.indexDeclarations()
 
         // Seed global binding types.
         for (const [name, id] of this.scopes.globalsByName) {
@@ -1225,26 +1429,25 @@ class TypeAnalyzer {
             else if (LANGUAGE_GLOBALS.includes(name)) this.bindingType.set(id, arrayOf(declaredUnknownType))
             else this.bindingType.set(id, anyType)
         }
-        // Let structural comparison see through nominal alias references —
-        // unavoidable for recursive types such as a class hierarchy.
-        // A module an `import()` reaches is analyzed in the middle of this
-        // run, and puts back what it found when it is done.
-        const outer = [
-            setAliasExpander(t => this.expand(t)),
-            setDeferredBound(t => this.deferredBound(t)),
-            // A string or a list fits a shape that names what it answers to.
-            setBuiltinMember((t, name) => (name === "length" ? this.lengthOf(t, name) : this.metatableMethod(t, name))),
-        ] as const
-        try {
+        // The aliases: the file's own resolved now, the libraries' when first
+        // named. One may name another module's type: that module says what
+        // it is from its declarations, checked or not (`aheadExports`).
+        this.inContext(() => {
+            this.resolveAllAliases()
+            // The program's own `declare`s, read now as they always were — what
+            // their types say wrong is said here.
+            for (const name of this.ownDeclares.keys()) this.libGlobalTypes.get(name)
+        })
+    }
+
+    run(): TypeAnalysis {
+        this.prepare()
+        this.inContext(() => {
             const env: FlowEnv = new Map()
             this.visitBlock(this.program.body, env)
             this.resolveDeferredDeclares()
             if (this.options.reportUnknownTypes) this.reportUnknownTypes()
-        } finally {
-            setAliasExpander(outer[0])
-            setDeferredBound(outer[1])
-            setBuiltinMember(outer[2])
-        }
+        })
         return {
             typeOf: this.typeOf,
             bindingType: this.bindingType,
@@ -1266,11 +1469,178 @@ class TypeAnalyzer {
         }
     }
 
+    /** Run `body` as this module: structural comparison sees through
+     *  nominal alias references with this module's aliases — unavoidable for
+     *  recursive types such as a class hierarchy. A module checked in the
+     *  middle of this one, or this one asked for a name by another, puts
+     *  back what it found when it is done. */
+    inContext<T>(body: () => T): T {
+        const outer = [
+            setAliasExpander(t => this.expand(t)),
+            setDeferredBound(t => this.deferredBound(t)),
+            // A string or a list fits a shape that names what it answers to.
+            setBuiltinMember((t, name) => (name === "length" ? this.lengthOf(t, name) : this.metatableMethod(t, name))),
+        ] as const
+        try {
+            return body()
+        } finally {
+            setAliasExpander(outer[0])
+            setDeferredBound(outer[1])
+            setBuiltinMember(outer[2])
+        }
+    }
+
+    // --------------------------------------------------------
+    // Exports, read while this module is checked
+    // --------------------------------------------------------
+    //
+    // An import cycle meets this module while its check is running further up
+    // the cycle. What it asks for is worked out from the declaration, as a
+    // name used above its declaration in one file is: `declaredAhead`.
+
+    /** Every name this module exports, and how to read it before its check
+     *  is done. Which names there are is read from the module as written. */
+    aheadExports(): AheadExports {
+        const values = new Map<string, () => Type | undefined>()
+        const types = new Map<string, () => ExportedType | undefined>()
+        let defaultValue: (() => Type | undefined) | undefined
+        const value = (node: { name: string; line: { start: number }; column: { start: number } }) => (): Type => {
+            this.prepare()
+            const id = this.bindingIdByName(node.name, node)
+            return id === undefined ? anyType : this.aheadValue(id)
+        }
+        const setValue = (name: string, read: () => Type | undefined): void => {
+            if (name === "default") defaultValue = read
+            else values.set(name, read)
+        }
+        // The program's own type names: an alias, an interface, a class.
+        const ownTypes = new Map<string, readonly GenericTypeParameter[]>()
+        for (const stmt of this.program.body.statements) {
+            const declaration = stmt.type === "ExportStatement" || stmt.type === "ExportDefaultStatement" ? stmt.declaration : stmt
+            if (declaration.type === "TypeAliasStatement") ownTypes.set(declaration.name.name, declaration.generics)
+            else if (declaration.type === "ExportTypeAliasStatement") ownTypes.set(declaration.alias.name.name, declaration.alias.generics)
+            else if (declaration.type === "ClassDeclaration") ownTypes.set(declaration.name.name, declaration.typeParams)
+        }
+        const ownType = (name: string) => (): ExportedType => this.aheadType(name, ownTypes.get(name) ?? [])
+        const stars: string[] = []
+        for (const stmt of this.program.body.statements) {
+            if (stmt.type === "ExportStatement") {
+                const declaration = stmt.declaration
+                if (declaration.type === "FunctionDeclaration") values.set(declaration.name.name, value(declaration.name))
+                else if (declaration.type === "ClassDeclaration") {
+                    values.set(declaration.name.name, value(declaration.name))
+                    types.set(declaration.name.name, ownType(declaration.name.name))
+                } else {
+                    for (const pattern of identifierPatterns(declaration.name)) values.set(pattern.name, value(pattern))
+                }
+            } else if (stmt.type === "ExportTypeAliasStatement") {
+                types.set(stmt.alias.name.name, ownType(stmt.alias.name.name))
+            } else if (stmt.type === "ExportDefaultStatement") {
+                if (stmt.declaration.type === "ClassDeclaration") {
+                    const name = stmt.declaration.name.name
+                    defaultValue = value(stmt.declaration.name)
+                    types.set(name, ownType(name))
+                    types.set("default", ownType(name))
+                } else {
+                    const expression = stmt.declaration
+                    defaultValue = () => this.aheadDefault(expression)
+                }
+            } else if (stmt.type === "ExportNamedStatement") {
+                if (stmt.source) {
+                    const from = this.moduleFor(stmt.source.value)
+                    if (!from) continue
+                    for (const s of stmt.specifiers) {
+                        const local = s.local.name
+                        if (stmt.typeOnly) {
+                            if (from.types.has(local)) types.set(s.exported.name, () => from.types.get(local))
+                            continue
+                        }
+                        if (local === "default") setValue(s.exported.name, () => from.default)
+                        else if (from.values.has(local)) setValue(s.exported.name, () => from.values.get(local))
+                        if (from.types.has(local)) types.set(s.exported.name, () => from.types.get(local))
+                    }
+                } else {
+                    for (const s of stmt.specifiers) {
+                        const id = this.scopes.bindingOf.get(s.local)
+                        if (!stmt.typeOnly && id !== undefined) setValue(s.exported.name, () => this.aheadValue(id))
+                        const local = s.local.name
+                        if (ownTypes.has(local)) types.set(s.exported.name, ownType(local))
+                        else {
+                            const imported = this.importedTypeName(local)
+                            if (imported) types.set(s.exported.name, () => imported.from.types.get(imported.name))
+                        }
+                    }
+                }
+            } else if (stmt.type === "ExportAllStatement") {
+                stars.push(stmt.source.value)
+            }
+        }
+        // `export *` last: a name this module exports itself wins, and the
+        // default is never part of it.
+        for (const specifier of stars) {
+            const from = this.moduleFor(specifier)
+            if (!from) continue
+            for (const name of from.values.keys()) if (!values.has(name)) values.set(name, () => from.values.get(name))
+            for (const name of from.types.keys()) if (!types.has(name)) types.set(name, () => from.types.get(name))
+        }
+        return { values, types, ...(defaultValue ? { default: defaultValue } : {}) }
+    }
+
+    /** The module a name this module imports as a type comes from, and its
+     *  name there — read from the import as written, so that which names
+     *  this module exports is known before anything about it is worked out. */
+    private importedTypeName(local: string): { from: ModuleExports; name: string } | undefined {
+        for (const stmt of this.program.body.statements) {
+            if (stmt.type !== "ImportStatement") continue
+            const name = stmt.defaultImport?.name === local ? "default"
+                : stmt.specifiers.find(s => s.local.name === local)?.imported.name
+            if (name === undefined) continue
+            const from = this.moduleFor(stmt.source.value)
+            return from?.types.has(name) ? { from, name } : undefined
+        }
+        return undefined
+    }
+
+    /** An exported name's type before this module's check is done: what the
+     *  walk has given it so far, or what its declaration says. */
+    private aheadValue(id: BindingId): Type {
+        this.prepare()
+        return this.inContext(() => this.silently(() => this.bindingType.get(id) ?? this.declaredAhead(id) ?? anyType))
+    }
+
+    /** An exported type while this module is being checked: the alias as far
+     *  as it is resolved, read here whenever it is expanded. A generic one is
+     *  handed out over its own parameters, for the importer to fill in. */
+    private aheadType(name: string, generics: readonly GenericTypeParameter[]): ExportedType {
+        this.prepare()
+        const params = generics.map(g => g.name)
+        const ref: GenericRefType = { kind: "genericRef", name, typeArguments: params.map(p => typeParam(p)), origin: this.origin }
+        const type = params.length
+            ? ref
+            : this.inContext(() => this.silently(() => (this.aliases.has(name) ? this.aliases.get(name) : undefined) ?? this.expand(ref)))
+        const analyzer = this
+        return {
+            type: type ?? ref,
+            params,
+            required: generics.filter(g => !g.default).length,
+            ...(generics.some(g => g.default)
+                ? { get defaults() { return analyzer.inContext(() => analyzer.typeDefaults(generics)) } }
+                : {}),
+        }
+    }
+
+    /** `export default <expr>` while this module is being checked. */
+    private aheadDefault(expression: Expression): Type {
+        this.prepare()
+        return this.typeOf.get(expression)
+            ?? this.inContext(() => this.silently(() => this.infer(expression, new Map())))
+    }
+
     // --------------------------------------------------------
     // Aliases
     // --------------------------------------------------------
 
-    private moduleFor(specifier: string): ModuleExports | undefined {
+    moduleFor(specifier: string): ModuleExports | undefined {
         if (!this.resolvedModules.has(specifier)) {
             this.resolvedModules.set(specifier, this.options.resolveModule?.(specifier))
         }
@@ -1285,7 +1655,6 @@ class TypeAnalyzer {
             this.diagnostics.push({ node: source, message: `Cannot find module '${source.value}'` })
             return
         }
-        if (exports.partial) return
         for (const name of names) {
             const found = name.name === "default"
                 ? exports.default !== undefined
@@ -1302,32 +1671,25 @@ class TypeAnalyzer {
             if (stmt.type !== "ImportStatement") continue
             const exports = this.moduleFor(stmt.source.value)
             if (!exports) continue
+            // Which names are types is what the module says; what each is,
+            // the module works out when it is first used here.
+            const register = (local: string, imported: string): void => {
+                if (!exports.types.has(imported)) return
+                this.importedTypes.defer(local, () => exports.types.get(imported) ?? { type: anyType, params: [] })
+                // Listed with the aliases: to hover, completion and
+                // highlighting an imported type is a type like any other. A
+                // local alias of the same name replaces it when the aliases
+                // resolve.
+                this.aliases.defer(local, () => this.importedTypes.get(local)?.type ?? anyType)
+            }
             // `import * as Shapes`: every exported type, as `Shapes.Circle`.
             if (stmt.namespaceImport) {
-                for (const [name, exported] of exports.types) {
-                    const qualified = `${stmt.namespaceImport.name}.${name}`
-                    this.importedTypes.set(qualified, exported)
-                    this.aliases.set(qualified, exported.type)
-                }
+                for (const name of exports.types.keys()) register(`${stmt.namespaceImport.name}.${name}`, name)
             }
             // `import Box from "./box"` where the default export is a class:
             // the name stands for the instance type too, as in TypeScript.
-            const asDefault = stmt.defaultImport && exports.types.get("default")
-            if (stmt.defaultImport && asDefault) {
-                this.importedTypes.set(stmt.defaultImport.name, asDefault)
-                this.aliases.set(stmt.defaultImport.name, asDefault.type)
-            }
-            for (const s of stmt.specifiers) {
-                const exported = exports.types.get(s.imported.name)
-                if (exported) {
-                    this.importedTypes.set(s.local.name, exported)
-                    // Listed with the aliases: to hover, completion and
-                    // highlighting an imported type is a type like any other.
-                    // A local alias of the same name replaces it when the
-                    // aliases resolve.
-                    this.aliases.set(s.local.name, exported.type)
-                }
-            }
+            if (stmt.defaultImport) register(stmt.defaultImport.name, "default")
+            for (const s of stmt.specifiers) register(s.local.name, s.imported.name)
         }
     }
 
@@ -2332,9 +2694,25 @@ class TypeAnalyzer {
                 this.deferredDeclares.set(stmt.name, stmt)
                 continue
             }
-            this.libGlobalTypes.set(stmt.name, this.declaredOver(this.libGlobalTypes.get(stmt.name), stmt))
+            // On top of what the libraries said, read when first used: it may
+            // name the file's imports and aliases.
+            const earlier = this.ownDeclares.get(stmt.name)
+            if (earlier) {
+                earlier.push(stmt)
+                continue
+            }
+            const declares = [stmt]
+            this.ownDeclares.set(stmt.name, declares)
+            const name = stmt.name
+            this.libGlobalTypes.defer(name, () => declares.reduce<Type | undefined>(
+                (type, s) => this.declaredOver(type, s),
+                this.libDeclares.has(name) ? this.resolveLibDeclares(name) : undefined,
+            ) ?? anyType)
         }
     }
+
+    /** The program's own `declare`s of each name, in order. */
+    private readonly ownDeclares = new Map<string, DeclareStatement[]>()
 
     /** Every library `declare` of `name`, in order. They are written at the
      *  top level of their files, so they are read as if there — outside any
@@ -3513,6 +3891,14 @@ class TypeAnalyzer {
                     this.applyContext(source, this.resolveType(target.typeAnnotation))
                 }
                 const inferred = source ? this.inferInitializer(stmt, source, env) : nilType
+                if (stmt.kind === "const" && target.type === "IdentifierPattern" && source) {
+                    const call = unwrapParens(source)
+                    const id = this.bindingIdByName(target.name, target)
+                    if (id !== undefined && (call.type === "CallExpression" || call.type === "MethodCallExpression")) {
+                        this.calledInto.set(id, call)
+                    }
+                    if (id !== undefined && call.type === "FunctionExpression") this.functionConsts.add(id)
+                }
                 if (this.emitDiagnostics && target.type === "IdentifierPattern" &&
                     target.typeAnnotation && source) {
                     const declared = this.resolveType(target.typeAnnotation)
@@ -3738,6 +4124,7 @@ class TypeAnalyzer {
             case "WhileStatement": {
                 this.checkAlwaysTruthy(stmt.condition)
                 const condType = this.infer(stmt.condition, env)
+                this.checkTruthyByType(stmt.condition, stmt.body)
                 const { whenTrue, whenFalse } = this.narrowFromCondition(stmt.condition, env)
                 const breaks = this.withBreakScope(() => this.visitBlock(stmt.body, whenTrue), stmt.label)
                 // The loop is left either because the condition failed or by a
@@ -3757,6 +4144,7 @@ class TypeAnalyzer {
                     this.visitBlock(stmt.body, bodyEnv)
                     this.infer(stmt.condition, bodyEnv)
                 }, stmt.label)
+                this.checkTruthyByType(stmt.condition)
                 const { whenTrue } = this.narrowFromCondition(stmt.condition, bodyEnv)
                 this.applyLoopExits([whenTrue, ...breaks], env)
                 return
@@ -3905,9 +4293,7 @@ class TypeAnalyzer {
                     if (this.emitDiagnostics) this.diagnostics.push({ node, message })
                 }
                 if (resolving && !exports) report(stmt.source, `Cannot find module '${specifier}'`)
-                // A module still being analyzed up an import cycle has nothing
-                // reliable to offer yet; read it as `any` and report nothing.
-                const usable = exports && !exports.partial ? exports : undefined
+                const usable = exports
 
                 if (stmt.namespaceImport) {
                     // The module's exports as one read-only object.
@@ -4214,6 +4600,7 @@ class TypeAnalyzer {
         for (const clause of stmt.clauses) {
             this.checkAlwaysTruthy(clause.condition)
             this.infer(clause.condition, elseEnv)
+            this.checkTruthyByType(clause.condition, clause.body)
             const { whenTrue, whenFalse } = this.narrowFromCondition(clause.condition, elseEnv)
             const branchEnv = forkEnv(whenTrue)
             this.visitBlock(clause.body, branchEnv)
@@ -7189,8 +7576,6 @@ class TypeAnalyzer {
                     if (this.emitDiagnostics) this.diagnostics.push({ node: source, message: `Cannot find module '${source.value}'` })
                     return anyType
                 }
-                // A module still being analyzed up an import cycle.
-                if (exports.partial) return anyType
                 const members: [string, ObjectProperty][] = [...exports.values]
                     .map(([name, type]) => [name, { type, optional: false, readonly: true }])
                 if (exports.default) members.push(["default", { type: exports.default, optional: false, readonly: true }])
@@ -7247,6 +7632,7 @@ class TypeAnalyzer {
             case "UnaryExpression": {
                 if (expr.operator === "not") this.checkAlwaysTruthy(expr.argument)
                 const arg = this.infer(expr.argument, env)
+                if (expr.operator === "not") this.checkTruthyByType(expr.argument)
                 switch (expr.operator) {
                     case "not": return booleanType
                     case "-": {
@@ -7281,6 +7667,7 @@ class TypeAnalyzer {
                 if (op === "and" || op === "or") this.checkAlwaysTruthy(expr.left)
                 if (op === "and") {
                     this.infer(expr.left, env)
+                    this.checkTruthyByType(expr.left)
                     const { whenTrue } = this.narrowFromCondition(expr.left, env)
                     const right = this.infer(expr.right, whenTrue)
                     return union([narrowFalsy(this.typeOf.get(expr.left) ?? anyType), right])
@@ -7441,6 +7828,7 @@ class TypeAnalyzer {
                 for (const c of expr.clauses) {
                     this.checkAlwaysTruthy(c.condition)
                     this.infer(c.condition, elseEnv)
+                    this.checkTruthyByType(c.condition)
                     const { whenTrue, whenFalse } = this.narrowFromCondition(c.condition, elseEnv)
                     branches.push(this.infer(c.body, whenTrue))
                     elseEnv = whenFalse
@@ -9691,6 +10079,118 @@ class TypeAnalyzer {
 
     private readonly alwaysTruthyReported = new WeakSet<Expression>()
 
+    /** A `const` and the call it holds the answer of: `const r = pcall(f)`. */
+    private readonly calledInto = new Map<BindingId, Expression>()
+
+    /** A `const` written as a function: `const f = function() ... end`. */
+    private readonly functionConsts = new Set<BindingId>()
+
+    /** A test whose type says it always passes, where the type can be taken
+     *  at its word:
+     *
+     *  - a call that answers a result object — `if (pcall(f))` — is an
+     *    error. One that answers another table, a function, a string or a
+     *    number — `while (string.len(s))`, 0 at the least — is a warning: a
+     *    declaration may promise more than the call keeps (`WaitForChild`
+     *    with a timeout is nil once it runs out), and a test of it is how
+     *    code guards against that;
+     *  - a function that is not called — `if (isReady)` — is an error, as
+     *    TypeScript makes it, unless the code it guards uses it;
+     *  - a `const` that holds a result object — `const r = pcall(f)`, then
+     *    `if (r)` — is a warning.
+     *
+     *  A field or an element read is never judged by its type: a map's value
+     *  and an array's element are typed as what they hold, and nil is just
+     *  what they may still turn out to be. `body` is what the test guards. */
+    private checkTruthyByType(condition: Expression, body?: Block): void {
+        if (!this.emitDiagnostics || this.alwaysTruthyReported.has(condition)) return
+        const inner = unwrapParens(condition)
+        const falsy = " is always truthy: this test always passes. Only 'nil' and 'false' are falsy"
+        // A result object is named as one: its type, written out, is long.
+        const report = (subject: string, type: Type, severity?: "warning"): void => {
+            this.alwaysTruthyReported.add(condition)
+            const result = this.isResultObject(type)
+            this.diagnostics.push({
+                node: condition,
+                message: result
+                    ? `${subject} a result object, which is always truthy: this test always passes. Test its 'success' instead`
+                    : `${subject} '${briefType(type)}', which${falsy}`,
+                ...(severity ? { severity } : {}),
+                ...(result ? { fix: { title: "Test 'success'", append: ".success" } } : {}),
+            })
+        }
+        if (inner.type === "CallExpression" || inner.type === "MethodCallExpression") {
+            const type = this.typeOf.get(inner)
+            if (type && this.alwaysTruthyType(type)) {
+                report("This call returns", type, this.isResultObject(type) ? undefined : "warning")
+            }
+            return
+        }
+        if (inner.type !== "Identifier" && inner.type !== "MemberExpression") return
+        const type = this.typeOf.get(inner)
+        if (!type) return
+
+        if (inner.type === "Identifier") {
+            const id = this.bindingIdOf(inner)
+            const binding = id === undefined ? undefined : this.scopes.bindings.get(id)
+            const call = id === undefined ? undefined : this.calledInto.get(id)
+            const held = call && this.typeOf.get(call)
+            if (binding?.isConst && held && this.alwaysTruthyType(held) && this.isResultObject(held)) {
+                report(`'${inner.name}' holds what a call returned,`, held, "warning")
+                return
+            }
+            // Only a function the code itself declares: a `const` read out of
+            // a map is typed as what the map holds, and may still be nil.
+            if (id === undefined || !(binding?.declaredBy === "function" || this.functionConsts.has(id))) return
+        } else {
+            if (inner.optional) return
+            const object = this.typeOf.get(inner.object)
+            if (!object || !this.declaresMember(object, inner.property.name)) return
+        }
+        if (!this.onlyFunctions(type)) return
+        if (body && usesAgain(body, inner)) return
+        this.alwaysTruthyReported.add(condition)
+        this.diagnostics.push({
+            node: condition,
+            message: "This function is always defined, so this test always passes. Did you mean to call it?",
+        })
+    }
+
+    /** Can a value of `t` only ever be truthy — a table, a function, a
+     *  string, a number? A type that does not say (`runtimeValues` has no
+     *  answer) and `unknown` are never judged. */
+    private alwaysTruthyType(t: Type): boolean {
+        const values = this.runtimeValues(t)
+        return !!values?.length && values.every(v => v.tag !== "nil" && v.tag !== "boolean" && v.tag !== "*")
+    }
+
+    private onlyFunctions(t: Type): boolean {
+        const values = this.runtimeValues(t)
+        return !!values?.length && values.every(v => v.tag === "function")
+    }
+
+    /** `{ success, data, error }`: what `pcall` and the like answer. */
+    private isResultObject(t: Type): boolean {
+        const x = this.expand(t)
+        const members = x.kind === "union" ? x.types : [x]
+        return members.every(m => {
+            const o = this.expand(m)
+            return o.kind === "object" && o.properties.has("success")
+        })
+    }
+
+    /** Does `t` declare `name` itself — not through an indexer, which says
+     *  nothing about which keys are there — and always hold it? */
+    private declaresMember(raw: Type, name: string): boolean {
+        const t = this.expand(raw)
+        if (t.kind === "union") return t.types.every(m => this.declaresMember(m, name))
+        if (t.kind === "object") {
+            const p = t.properties.get(name)
+            if (p) return !p.optional
+        }
+        return this.metatableMethod(t, name) !== undefined
+    }
+
     /** A warning, not an error: the program means something, only not what
      *  was meant. */
     private alwaysTheSame(node: Expression, op: string, l: Type, r: Type): void {
@@ -10190,7 +10690,9 @@ class TypeAnalyzer {
         this.emitDiagnostics = false
         try {
             let type: Type | undefined
-            if (statement.type === "DeclareStatement") {
+            if (statement.type === "ImportStatement") {
+                type = this.importedValue(statement, id)
+            } else if (statement.type === "DeclareStatement") {
                 type = this.resolveType(statement.valueType)
             } else if (statement.type === "FunctionDeclaration") {
                 type = statement.signatures?.length
@@ -10215,11 +10717,39 @@ class TypeAnalyzer {
         }
     }
 
+    /** What the name `id` an import introduces holds, as the module it
+     *  comes from has it — the way the walk reaching the import gives it. */
+    private importedValue(statement: ImportStatement, id: BindingId): Type {
+        const exports = this.options.resolveModule ? this.moduleFor(statement.source.value) : undefined
+        if (!exports) return anyType
+        const is = (name: Identifier | undefined): boolean => name !== undefined && this.bindingIdByName(name.name, name) === id
+        if (is(statement.namespaceImport)) {
+            const members: [string, ObjectProperty][] = [...exports.values]
+                .map(([name, type]) => [name, { type, optional: false, readonly: true }])
+            if (exports.default) members.push(["default", { type: exports.default, optional: false, readonly: true }])
+            return objectType(members)
+        }
+        if (is(statement.defaultImport)) return exports.default ?? anyType
+        const specifier = statement.specifiers.find(s => is(s.local))
+        return (specifier && exports.values.get(specifier.imported.name)) ?? anyType
+    }
+
     /** Every function declaration, and every plain name the module declares
      *  at its top level. */
     private indexAheadDeclarations(): Map<BindingId, Statement> {
         const out = new Map<BindingId, Statement>()
         for (const statement of this.program.body.statements) {
+            // An import's names: read from the module before the walk
+            // reaches the import — by an export another module asks for
+            // while this one is being checked.
+            if (statement.type === "ImportStatement") {
+                const names = [statement.defaultImport, statement.namespaceImport, ...statement.specifiers.map(s => s.local)]
+                for (const name of names) {
+                    const id = name && this.bindingIdByName(name.name, name)
+                    if (id !== undefined) out.set(id, statement)
+                }
+                continue
+            }
             const declaration = statement.type === "ExportStatement" ? statement.declaration : statement
             if (declaration.type !== "VariableDeclaration") continue
             const target = declaration.name
