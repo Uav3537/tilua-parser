@@ -8,9 +8,9 @@ export * from '@lexer/token'
 export * from '@ast/nodes'
 import { analyzeScopes, getBinding, isGlobal, isUnassignedGlobal, LANGUAGE_GLOBALS } from '@ast/analyzeScopes'
 export type { ScopeAnalysis, ScopeDiagnostic, Binding, BindingId, BindingKind } from '@ast/analyzeScopes'
-import { analyzeTypes, moduleExports } from '@ast/analyzeTypes'
+import { analyzeTypes, analyzeModule } from '@ast/analyzeTypes'
 import { classesOf, exportsFingerprint } from '@ast/exportsFingerprint'
-export type { TypeAnalysis, AnalyzeTypesOptions, TypeDiagnostic, ModuleExports, ExportedType } from '@ast/analyzeTypes'
+export type { TypeAnalysis, AnalyzeTypesOptions, TypeDiagnostic, ModuleExports, ExportedType, TypedModule } from '@ast/analyzeTypes'
 export * from '@ast/typeModel'
 // The language's own utility types (`Partial`, `ReturnType`, ...) are built
 // in; see `PRELUDE_SOURCE`. So is Lua's standard library — `print`, `pairs`,
@@ -38,7 +38,7 @@ export {
     tokenize, LexError,
     parse, parseTokens, parseExpressionFromSource, parseWithRecovery, ParseError,
     analyzeScopes, getBinding, isGlobal, isUnassignedGlobal, LANGUAGE_GLOBALS,
-    analyzeTypes, moduleExports, classesOf, exportsFingerprint,
+    analyzeTypes, analyzeModule, classesOf, exportsFingerprint,
 }
 
 export const tilua = {

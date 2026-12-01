@@ -7,7 +7,7 @@
 import { join, resolve, sep } from "node:path"
 import {
     findConfig, loadConfig, resolveTypeLibraries, resolveModulePath, importExpressions, sourceMapTypes,
-    parse, parseWithRecovery, analyzeScopes, analyzeTypes, moduleExports, formatType, typeKey, withoutAliasName, applyDirectives,
+    parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives,
     type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
     union, difference, literal, unknownType, numberType, nilType,
@@ -440,7 +440,9 @@ const rel = (path: string | undefined): string | undefined =>
             if (source === undefined) return undefined
             const p = parse(source)
             const s = analyzeScopes(p)
-            return moduleExports(p, s, analyzeTypes(p, s))
+            const m = analyzeModule(p, s)
+            m.check()
+            return m.exports
         }
         const types = analyzeTypes(program, scopes, { resolveModule })
         const bindings: Record<string, string> = {}
@@ -1400,6 +1402,54 @@ const rel = (path: string | undefined): string | undefined =>
         [truthy("A number, even 0,") + "; write 'true' for a loop that runs until it breaks"],
         [],
     ])
+
+    // What a call answers is judged by its type: `pcall(f)` is a result
+    // object, never nil. A function left uncalled, and a `const` holding such
+    // an answer, are caught too; a field or an element read never is.
+    {
+        const result = (subject: string) => `${subject} a result object, which is always truthy: this test always passes. Test its 'success' instead`
+        const uncalled = "This function is always defined, so this test always passes. Did you mean to call it?"
+        const typed = (code: string) => {
+            const program = parse(code)
+            const types = analyzeTypes(program, analyzeScopes(program), {})
+            return types.diagnostics.map(d => [d.severity ?? "error", d.message, d.fix?.append ?? null])
+        }
+        check("condition: a call, a function or a const whose type is always truthy", [
+            typed("function f() {}\nif (pcall(f)) { print(1) }"),
+            typed("function f() {}\nwhile (pcall(f)) { break }"),
+            typed("function f() {}\nconst x = not pcall(f)"),
+            typed("function f() {}\nconst r = pcall(f)\nif (r) { print(1) }"),
+            typed("function f() {}\nif (pcall(f).success) { print(1) }\nconst r = pcall(f)\nif (r.success) { print(2) }"),
+            typed("declare s: string\nif (string.len(s)) { print(1) }"),
+            typed("declare function get(): { a: number }\nconst x = get() and 1\nconst y = get() or 1"),
+            typed("function ready(): boolean { return true }\nif (ready) { print(1) }"),
+            typed("declare o: { go: () => void }\nif (o.go) { print(1) }"),
+            typed("declare o: { go: () => void }\nif (o.go) { o.go() }\nconst cb = function() {}\nif (cb) { cb() }"),
+            typed("declare m: { [string]: () => void }\nif (m.x) { print(1) }"),
+            typed("declare m: { [string]: { a: number } }\ndeclare k: string\nif (m[k]) { print(1) }"),
+            typed("declare function get(): { a: number } | nil\ndeclare function g(): any\ndeclare function u(): unknown\n"
+                + "if (get()) { print(1) }\nif (g()) { print(2) }\nif (u()) { print(3) }"),
+            typed("declare handlers: { [number]: () => void }\nconst h = handlers[1]\nif (not h) { print(1) }\n"
+                + "declare function find(): { a: number }\nconst found = find()\nif (found and found.a) { print(2) }"),
+            typed("const f = function() {}\nif (f) { print(1) }"),
+        ], [
+            [["error", result("This call returns"), ".success"]],
+            [["error", result("This call returns"), ".success"]],
+            [["error", result("This call returns"), ".success"]],
+            [["warning", result("'r' holds what a call returned,"), ".success"]],
+            [],
+            [["warning", "This call returns 'number', which is always truthy: this test always passes. Only 'nil' and 'false' are falsy", null]],
+            [["warning", "This call returns '{ a: number }', which is always truthy: this test always passes. Only 'nil' and 'false' are falsy", null]],
+            [["error", uncalled, null]],
+            [["error", uncalled, null]],
+            [],
+            [],
+            [],
+            [],
+            [],
+            [["error", uncalled, null]],
+        ])
+    }
 
     // A type parameter written in two places is pinned down by the first
     // argument, and an argument that disagrees is reported rather than
@@ -3714,7 +3764,9 @@ function g() {
             if (source === undefined) return undefined
             const p = parse(source)
             const s = analyzeScopes(p)
-            return moduleExports(p, s, analyzeTypes(p, s))
+            const m = analyzeModule(p, s)
+            m.check()
+            return m.exports
         }
         const types = analyzeTypes(program, scopes, { resolveModule })
         const bindings: Record<string, string> = {}
@@ -6054,7 +6106,9 @@ function g() {
     const other = parse("export const sig = nil as any as Signal<[]>")
     const resolveModule = (): ModuleExports => {
         const scopes = analyzeScopes(other)
-        return moduleExports(other, scopes, analyzeTypes(other, scopes, { libs: [lib] }))
+        const m = analyzeModule(other, scopes, { libs: [lib] })
+        m.check()
+        return m.exports
     }
     const program = parse("const m = import(\"./other\")\nconst s: Signal<[]> = m.sig\nconst t: Signal<[]> = s")
     const scopes = analyzeScopes(program)

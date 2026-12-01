@@ -12,7 +12,7 @@ import { join, relative, dirname } from "path";
 import { fileURLToPath } from "url";
 
 import {
-    parse, analyzeScopes, analyzeTypes, moduleExports, isUnassignedGlobal, formatType,
+    parse, analyzeScopes, analyzeTypes, analyzeModule, isUnassignedGlobal, formatType,
     findConfig, resolveModulePath,
 } from "../src/index.js";
 import type { Type, ModuleExports } from "../src/index.js";
@@ -51,33 +51,22 @@ const failures: string[] = [];
 
 // Imports resolve against the other smoketest files, relative to the importer,
 // so a module test checks real exported types rather than `any`.
-const exportsCache = new Map<string, ModuleExports>();
-const inProgress = new Set<string>();
+const modules = new Map<string, ModuleExports | undefined>();
 
 function resolverFor(file: string) {
     return (specifier: string): ModuleExports | undefined => {
         const target = resolveModulePath(file, specifier, config);
         if (!target) return undefined;
-        if (inProgress.has(target)) return { values: new Map(), types: new Map(), partial: true };
-        const cached = exportsCache.get(target);
-        if (cached) return cached;
-        let text: string;
+        if (modules.has(target)) return modules.get(target);
+        let exports: ModuleExports | undefined;
         try {
-            text = readFileSync(target, "utf8");
+            const program = parse(readFileSync(target, "utf8"));
+            exports = analyzeModule(program, analyzeScopes(program), { resolveModule: resolverFor(target) }).exports;
         } catch {
-            return undefined;
+            exports = undefined;
         }
-        inProgress.add(target);
-        try {
-            const program = parse(text);
-            const scopes = analyzeScopes(program);
-            const types = analyzeTypes(program, scopes, { resolveModule: resolverFor(target) });
-            const exports = moduleExports(program, scopes, types, resolverFor(target));
-            exportsCache.set(target, exports);
-            return exports;
-        } finally {
-            inProgress.delete(target);
-        }
+        modules.set(target, exports);
+        return exports;
     };
 }
 
