@@ -1325,7 +1325,7 @@ const rel = (path: string | undefined): string | undefined =>
         ["'()' is not a type: a function that returns nothing returns 'nil' (1:16)"],
         ["Several types in parentheses are a pack, which tilua does not have: write a tuple, '[A, B]' (1:16)"],
         ["tilua has no pack parameters: write '<T extends unknown[]>', and take it as '...args: T' (1:9)"],
-        ["A function returns one value: return several as an array, 'return [a, b]' (2:5)"],
+        ["Return several values as 'return ...[a, b]', or one array of them as 'return [a, b]' (2:5)"],
     ])
 
     // Bare `...` is gone: a function takes a rest parameter, and what a script
@@ -3720,7 +3720,7 @@ function g() {
     // A spread goes in a call's arguments or an array, not where one value is.
     check("spread: not where one value goes",
         parseWithRecovery("declare pair: string[]\nconst a = ...pair").errors.map(e => e.message),
-        ["A spread goes in a call's arguments or an array: take values out of an array with a destructuring, 'const [a, b] = xs' (2:11)"])
+        ["A spread goes in a call's arguments, an array or a 'return': take values out of an array with a destructuring, 'const [a, b] = xs' (2:11)"])
 
     // One name, one value: several are an array, taken apart with a
     // destructuring. Written the Luau way, it is read as that destructuring.
@@ -6114,6 +6114,156 @@ function g() {
     const scopes = analyzeScopes(program)
     const types = analyzeTypes(program, scopes, { libs: [lib], resolveModule })
     check("import(): a type from the module is the type the importer names", types.diagnostics.map(d => d.message), [])
+}
+
+
+// --- several values: `return ...list` and `...[A, B]` --------------------
+{
+    const read = (code: string): { types: Record<string, string>; errors: string[] } => {
+        const program = parse(code)
+        const scopes = analyzeScopes(program)
+        const analysis = analyzeTypes(program, scopes, {})
+        const types: Record<string, string> = {}
+        for (const [id, binding] of scopes.bindings) {
+            const t = analysis.bindingType.get(id)
+            if (binding.kind !== "global" && t) types[binding.name] = formatType(t)
+        }
+        return { types, errors: analysis.diagnostics.map(d => `${d.message} (${(d.node as { line: { start: number } }).line.start})`) }
+    }
+    const m = "function m(): ...[number, number, number] {\n    return ...[1, 2, 3]\n}\n"
+    check("packs: a return type and a return of several values", read(m).types.m, "() => ...[number, number, number]")
+    check("packs: inferred from 'return ...[a, b]', the literal read as a tuple",
+        read("function f() { return ...[1, \"a\"] }").types.f, "() => ...[number, string]")
+    check("packs: an arrow's body", read("const f = () => ...[true, 2]").types.f, "() => ...[boolean, number]")
+    check("packs: 'return f()' hands every value on", read(m + "function g() { return m() }").types.g, "() => ...[number, number, number]")
+    check("packs: a plain return beside several values is a list of one",
+        read("function f(c: boolean) {\n    if (c) return ...[1, 2]\n    return \"x\"\n}").types.f, "(c: boolean) => ...([number, number] | [\"x\"])")
+    {
+        const { types, errors } = read(m + [
+            "const all = [m()]",
+            "const more = [0, m()]",
+            "const mid = [0, m(), \"x\"]",
+            "const first = m()",
+            "const sum = m() + 1",
+            "const one = [(m())]",
+        ].join("\n"))
+        check("packs: a list takes every value, wherever the call is in it",
+            [types.all, types.more, types.mid], ["[number, number, number]", "[number, number, number, number]", "[number, number, number, number, string]"])
+        check("packs: as a value, a call is its first value", [types.first, types.sum, types.one], ["number", "number", "number[]"])
+        check("packs: no errors in what lists and values do", errors, [])
+    }
+    {
+        const { errors } = read(m + [
+            "function f(a: number, b: number, c: number, s: string) {}",
+            "f(m(), \"ok\")",
+            "f(m(), 1)",
+            "f(m())",
+        ].join("\n"))
+        check("packs: arguments are matched place by place, each value one place", errors, [
+            "Argument of type '1' is not assignable to parameter of type 'string' (6)",
+            "Expected 4 arguments, got 3 (7)",
+        ])
+    }
+    {
+        const program = parse(m + "function f(a: number, b: number, c: number, s: (x: number) => string) {}\nf(m(), x => tostring(x))")
+        const scopes = analyzeScopes(program)
+        const analysis = analyzeTypes(program, scopes, {})
+        const x = [...scopes.bindings].find(([, b]) => b.name === "x")!
+        check("packs: a callback after the values takes its parameter's type", [formatType(analysis.bindingType.get(x[0])!), analysis.diagnostics.length], ["number", 0])
+    }
+    check("packs: destructuring a call reads its first value", read(m + "const [a, b] = m()").errors,
+        ["'m()' is not an array: type 'number' cannot be destructured with [ ] (4)"])
+    check("packs: several values are not one",
+        read(m + "const k: () => number = m").errors, ["Type '() => ...[number, number, number]' is not assignable to '() => number' (4)"])
+    check("packs: one value fits several of which the rest may be missing",
+        read("const ok: () => ...[number, string?] = () => 5").errors, [])
+    check("packs: too many values for the return type",
+        read("function f(): ...[number] {\n    return ...[1, 2]\n}").errors,
+        ["Type '...[number, number]' is not assignable to '...[number]': it returns 2 values where 1 is expected (2)"])
+    check("packs: no values at all", read("function f(): ...[] {\n    return\n}\nfunction g(): ...[] {}").errors, [])
+    check("packs: a number of values not known only goes last",
+        read("function v(): ...number[] { return ...[1, 2] }\nfunction f(a: number, s: string) {}\nf(v(), \"s\")\nprint(v())").errors,
+        ["This call returns '...number[]', a number of values not known, so it can only fill a rest parameter: it has to be the last argument (3)"])
+    check("packs: only a list is several values",
+        read("function f(): ...number { return 1 }").errors.map(e => e.replace(/ \(\d+\)$/, "")),
+        ["Several values are the places of a list, '...[A, B]', and 'number' is not one: one value is written without '...'"])
+    {
+        const { types, errors } = read([
+            "let i = 0",
+            "function step(): ...[number, string] | [nil] {",
+            "    i++",
+            "    if (i > 3) return ...[nil]",
+            "    return ...[i, \"x\"]",
+            "}",
+            "for (const [n, s] of step) { print(n, s) }",
+        ].join("\n"))
+        check("packs: an iterator handing out several values each step", [types.n, types.s, errors], ["number", "string", []])
+    }
+    {
+        const program = parse("function step(): ...[number, string] { return ...[1, \"a\"] }\nfor (const [a, b] of step) { }")
+        const analysis = analyzeTypes(program, analyzeScopes(program), {})
+        const loop = program.body.statements[1] as GenericForStatement
+        check("packs: the loop knows how many values each step hands out", analysis.loops.get(loop), { walks: "function", viaIter: false, values: 2 })
+    }
+    {
+        const program = parse(m + "const a = [m()]\nconst b = [(m())]")
+        const analysis = analyzeTypes(program, analyzeScopes(program), {})
+        const element = (i: number): never => (program.body.statements[i] as unknown as { init: { elements: never[] } }).init.elements[0]
+        check("packs: the calls that hand over several values, for the compiler",
+            [formatType(analysis.packs.get(element(1))!), analysis.packs.has(element(2))], ["[number, number, number]", false])
+    }
+}
+
+// --- import cycles: what is worked out part way round one -------------------
+// `main` names `Keys` from `stats`, which reads `Configs` from `controller`,
+// whose values call back into `main` through `skills`. Reading `main`'s
+// `states` there meets `Keys` still being worked out: what that gives is not
+// what `states` is once the cycle closes.
+{
+    const files: Record<string, string> = {
+        main: [
+            `import { Start } from "./menu"`,
+            `import { Keys } from "./stats"`,
+            `export type State = { [K in Keys]: { kind: K, ok: boolean } }[Keys]`,
+            `export const states: { [string]: { kind: "menu" } | State } = {}`,
+            `export function get(name: string) {`,
+            `    const st = states[name]`,
+            `    if (not st or st.kind == "menu") return nil`,
+            `    return st.ok`,
+            `}`,
+            `const s = states["x"]`,
+            `Start()`,
+        ].join("\n"),
+        menu: `import { states } from "./main"\nexport function Start() {}`,
+        stats: `import { Configs } from "./controller"\nexport type Keys = keyof typeof Configs`,
+        controller: `import { make } from "./skills"\nexport const Configs = { A: make(), B: make() }`,
+        skills: `import { get } from "./main"\nexport function make() { return get("a") }`,
+    }
+    const modules = new Map<string, { module: ReturnType<typeof analyzeModule>; scopes: ReturnType<typeof analyzeScopes> }>()
+    const moduleOf = (name: string) => {
+        let found = modules.get(name)
+        if (!found) {
+            const program = parse(files[name])
+            const scopes = analyzeScopes(program)
+            found = { module: analyzeModule(program, scopes, { resolveModule: s => moduleOf(s.replace("./", "")).module.exports }), scopes }
+            modules.set(name, found)
+        }
+        return found
+    }
+    // As the compiler goes: what a module imports first, `main` last.
+    for (const name of ["menu", "skills", "controller", "stats", "main"]) moduleOf(name).module.check()
+    const main = moduleOf("main")
+    const types = main.module.check()
+    const typeOf = (name: string) => {
+        for (const [id, type] of types.bindingType) if (main.scopes.bindings.get(id)!.name === name) return formatType(type)
+        return undefined
+    }
+    check("cycles: a type read part way round a cycle is not kept",
+        [typeOf("states"), typeOf("s")],
+        [
+            `{ [string]: { kind: "menu" } | { kind: "A", ok: boolean } | { kind: "B", ok: boolean } }`,
+            `{ kind: "menu" } | { kind: "A", ok: boolean } | { kind: "B", ok: boolean }`,
+        ])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

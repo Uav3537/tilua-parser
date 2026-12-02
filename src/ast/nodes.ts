@@ -552,6 +552,8 @@ export interface GenericForStatement extends BaseNode {
 
 /** `return` / `return value`. A function gives back one value; several are
  *  an array — `return [a, b]`, a table. */
+/** `return value`, or `return ...list`: the list's values, each one a value
+ *  the function hands back (the argument is then a `SpreadElement`). */
 export interface ReturnStatement extends BaseNode {
     type: "ReturnStatement"
     argument?: Expression
@@ -979,10 +981,13 @@ export interface InferTypeNode extends BaseNode {
     constraint?: TypeNode
 }
 
-/** `...T` inside a tuple type: the elements of `T`, in its place. */
+/** `...T` inside a tuple type: the elements of `T`, in its place. With
+ *  `pack`, a return type `...[A, B]`: the function hands back several values,
+ *  the places of the list `T`. */
 export interface RestTypeNode extends BaseNode {
     type: "RestTypeNode"
     typeAnnotation: TypeNode
+    pack?: boolean
 }
 
 /** `{ [K in C]: V }` — a mapped type. `optional` / `readonly` carry the

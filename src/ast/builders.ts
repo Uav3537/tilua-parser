@@ -433,15 +433,19 @@ export class Parser {
      *  declaration's, an assignment's — read whole, so that writing several
      *  is reported once and the rest still means something. A spread belongs
      *  in a call's arguments or an array, and is reported here too. */
-    private expressionListOr(stop: () => boolean): Expression[] {
+    private expressionListOr(stop: () => boolean, spreadFirst = false): Expression[] {
         const until = (): boolean => stop() || this.checkPunctuator(",")
-        const item = (): Expression => {
+        // `return ...xs` hands back the values of a list: the one place
+        // besides a call's arguments and an array that a spread belongs.
+        const item = (first: boolean): Expression => {
             if (!(this.checkOperator("...") && this.startsSpread())) return this.expressionOr(until)
-            this.problem("A spread goes in a call's arguments or an array: take values out of an array with a destructuring, 'const [a, b] = xs'")
+            if (!(first && spreadFirst)) {
+                this.problem("A spread goes in a call's arguments, an array or a 'return': take values out of an array with a destructuring, 'const [a, b] = xs'")
+            }
             return this.parseSpreadArgument(until)
         }
-        const list = [item()]
-        while (this.matchPunctuator(",")) list.push(item())
+        const list = [item(true)]
+        while (this.matchPunctuator(",")) list.push(item(false))
         return list
     }
 
@@ -2007,13 +2011,15 @@ export class Parser {
         // may follow it, and what begins a statement on the next line is that.
         const nextStatement = this.onNewLine() && beginsStatement(this.tokens, this.cursor)
         if (!pastLine() && !nextStatement && this.isExpressionStart()) {
-            const values = this.expressionListOr(pastLine)
+            const values = this.expressionListOr(pastLine, true)
             argument = values[0]
-            // A function gives back one value. Several are an array, which
-            // is what the rest of the file is read as once this is reported.
+            // Several values are returned as the values of one list,
+            // `return ...[a, b]`: that is what the rest of the file is read
+            // as once this is reported.
             if (values.length > 1) {
-                this.problemAt(start, "A function returns one value: return several as an array, 'return [a, b]'")
-                argument = this.valuesAsArray(values)
+                this.problemAt(start, "Return several values as 'return ...[a, b]', or one array of them as 'return [a, b]'")
+                const list = this.valuesAsArray(values.map(v => (v.type === "SpreadElement" ? v.argument : v)))
+                argument = { type: "SpreadElement", argument: list, ...spanFrom(list, list) }
             }
         }
         return { type: "ReturnStatement", argument, ...spanFrom(start, this.previous()) }
@@ -3431,6 +3437,14 @@ export class Parser {
     /** What a function returns: one type. `T...` is reported as the pack it
      *  is, and the type after it read. */
     private parseReturnType(): TypeNode {
+        // `...[A, B]`: the function hands back several values, the list's
+        // places. Only a return type says this: several values are never
+        // one value to hold, so no other type can be them.
+        if (this.checkOperator("...")) {
+            const dots = this.advance()
+            const typeAnnotation = this.parseType()
+            return { type: "RestTypeNode", typeAnnotation, pack: true, ...spanFrom(dots, this.previous()) } as RestTypeNode
+        }
         this.rejectPackReference()
         return this.parseType()
     }
@@ -3542,6 +3556,8 @@ export class Parser {
      *  an assignment, which is a statement: the body is that
      *  statement, and the function returns nothing. */
     private parseArrowExpressionBody(): Block {
+        // `() => ...[a, b]` returns the list's values, as `return ...` does.
+        if (this.checkOperator("...") && this.startsSpread()) return this.returnOf(this.parseSpreadArgument(() => false))
         const start = this.cursor
         const errors = this.errors.length
         const expression = this.parseExpression(0)
