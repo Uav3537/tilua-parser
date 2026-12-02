@@ -1,6 +1,6 @@
 {
   "name": "@tilua/parser",
-  "version": "10.0.0",
+  "version": "11.0.0",
   "description": "tilua parser for roblox",
   "main": "./dist/index.js",
   "module": "./dist/index.js",

@@ -31,6 +31,7 @@ export type Type =
     | TemplateLiteralType
     | DifferenceType
     | SpreadType
+    | PackType
 
 /** `any` — opts out of checking. Assignable to and from everything. */
 export interface AnyType { kind: "any"; alias?: string }
@@ -112,6 +113,33 @@ export interface SpreadType { kind: "spread"; type: Type }
 
 export function spread(type: Type): SpreadType {
     return { kind: "spread", type }
+}
+
+/** `...[A, B]` — what a function returns when it hands back several values:
+ *  `list` is them as a list type (a tuple, an array, a union of those, or a
+ *  type parameter standing for one). It is only ever a `FunctionType`'s
+ *  `returns`: a call is read as its first value, and as every value only
+ *  where a list takes them — an array's elements, a call's arguments, a
+ *  `return`. No variable holds several values, so no other type is one. */
+export interface PackType { kind: "pack"; list: Type; alias?: string }
+
+export function pack(list: Type): PackType {
+    return { kind: "pack", list }
+}
+
+/** Does a function returning `t` hand back several values — a pack, or a
+ *  union with one in it? */
+export function isPack(t: Type): boolean {
+    return t.kind === "pack" || (t.kind === "union" && t.types.some(m => m.kind === "pack"))
+}
+
+/** What a function returning `t` hands back, as a list: a pack's own list,
+ *  one value a list of it, and `void` none at all. */
+export function returnedList(t: Type): Type {
+    if (t.kind === "pack") return t.list
+    if (isVoid(t)) return tuple([])
+    if (t.kind === "union" && t.types.some(m => m.kind === "pack")) return union(t.types.map(returnedList))
+    return tuple([t])
 }
 
 export interface ObjectProperty {
@@ -587,6 +615,8 @@ export function substitute(t: Type, subst: Map<string, Type>): Type {
             return { ...arrayOf(substitute(t.element, subst)), readonly: t.readonly }
         case "spread":
             return spread(substitute(t.type, subst))
+        case "pack":
+            return pack(substitute(t.list, subst))
         case "tuple":
             return tupleMeta(tuple(t.elements.map(e => substitute(e, subst)), t.rest && substitute(t.rest, subst)), t)
         case "object": {
@@ -741,6 +771,9 @@ function classArguments(t: Type, name: string): readonly Type[] | undefined {
 export type Unification = "union" | "first"
 
 export function unify(param: Type, arg: Type, vars: Set<string>, out: Map<string, Type>, how: Unification = "union"): void {
+    // `() => ...R` given a function: `R` is the list of what it returns.
+    if (param.kind === "pack") return unify(param.list, returnedList(arg), vars, out, how)
+    if (arg.kind === "pack") return unify(tuple([param]), arg.list, vars, out, how)
     if (param.kind === "typeParam" && param.noInfer) return
     if (param.kind === "typeParam" && param.constraint && !vars.has(param.name)) {
         unify(param.constraint, arg, vars, out, how)
@@ -1251,6 +1284,7 @@ export function mappedList(t: MappedType): Type | undefined {
 }
 
 export function isAssignable(rawA: Type, rawB: Type): boolean {
+    if (isPack(rawA) || isPack(rawB)) return isPackAssignable(rawA, rawB)
     // `()` (the empty type pack, "returns nothing") and `nil` describe the
     // same observable value in Lua: reading the result of a call that returns
     // nothing yields nil. A function inferred `-> nil` therefore satisfies a
@@ -1620,6 +1654,14 @@ function isFunctionAssignable(a: FunctionType, b: FunctionType): boolean {
     return isAssignable(a.returns, b.returns)
 }
 
+/** Several values fit where several are wanted as their lists do: as many
+ *  as are wanted, each fitting its place — one value is a list of one, so a
+ *  function returning one value fits `...[T, U?]`, and one returning
+ *  `...[A, B]` no `A`: its second value would go unread. */
+function isPackAssignable(a: Type, b: Type): boolean {
+    return isAssignable(returnedList(a), returnedList(b))
+}
+
 /** How many arguments a call of `f` has to pass. */
 function requiredParams(f: FunctionType): number {
     let n = 0
@@ -1901,6 +1943,7 @@ function containsFreeTypeParam(t: Type, seen: Set<Type>, bound: Set<string>): bo
         case "infer": return !bound.has(t.name) || (!!t.constraint && containsTypeParam(t.constraint, seen, bound))
         case "array": return containsTypeParam(t.element, seen, bound)
         case "spread": return containsTypeParam(t.type, seen, bound)
+        case "pack": return containsTypeParam(t.list, seen, bound)
         case "tuple": return tupleMembers(t).some(e => containsTypeParam(e, seen, bound))
         case "union":
         case "intersection": return t.types.some(m => containsTypeParam(m, seen, bound))
@@ -2283,6 +2326,8 @@ function collectTypeParams(t: Type | undefined, out: Map<string, Type>, seen = n
             return
         case "array": collectTypeParams(t.element, out, seen); return
         case "tuple": for (const e of tupleMembers(t)) collectTypeParams(e, out, seen); return
+        case "spread": collectTypeParams(t.type, out, seen); return
+        case "pack": collectTypeParams(t.list, out, seen); return
         case "union":
         case "intersection": for (const m of t.types) collectTypeParams(m, out, seen); return
         case "keyof": collectTypeParams(t.target, out, seen); return
@@ -2410,6 +2455,7 @@ function formatTypeUncached(t: Type): string {
         case "indexedAccess": return `${formatAtom(t.objectType)}[${formatType(t.indexType)}]`
         case "infer": return t.constraint ? `infer ${t.name} extends ${formatType(t.constraint)}` : `infer ${t.name}`
         case "spread": return `...${formatAtom(t.type)}`
+        case "pack": return `...${formatAtom(t.list)}`
         case "conditional":
             return `${formatAtom(t.checkType)} extends ${formatAtom(t.extendsType)} ? ${formatType(t.trueType)} : ${formatType(t.falseType)}`
         case "mapped": {

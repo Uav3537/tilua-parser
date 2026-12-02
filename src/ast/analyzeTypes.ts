@@ -19,6 +19,7 @@ import {
     isClassType,
     isPossiblyFalsy, isPossiblyTruthy, THIS_TYPE, withThis, tupleMeta, tupleLength, minLengthOf, tupleParams, type ArrayType, type TupleType,
     formatType, typeKey, TREE_CLASS_PREFIX, mergeObjectMembers, withAliasName, equalTypes, withoutReceiver,
+    pack, isPack, returnedList, type PackType,
 } from "./typeModel"
 
 // ============================================================
@@ -89,6 +90,10 @@ const MAX_TYPE = 120
 const MAX_INSTANTIATION_DEPTH = 100
 const MAX_REDUCE_DEPTH = 800
 
+/** A `return` with nothing after it: `nil` as a value, and no values at all
+ *  beside a `return` of several (`joinReturns`). */
+const BARE_RETURN: Type = { kind: "primitive", name: "nil" }
+
 /** How a `for (const item of source)` walks its source — what lowering needs,
  *  decided with the item's type so the two cannot drift apart.
  *  - `keys`: `for (const key in table)`, a table's keys.
@@ -103,6 +108,10 @@ const MAX_REDUCE_DEPTH = 800
 export interface LoopForm {
     readonly walks: "keys" | "values" | "function" | "iteration"
     readonly viaIter: boolean
+    /** `function`: an iterator that hands out several values each time
+     *  (`() => ...[K, V]`) — how many, when that is known. The item is them
+     *  as a list, which the loop takes apart straight away. */
+    readonly values?: number | "unknown"
 }
 
 export interface TypeAnalysis {
@@ -146,6 +155,11 @@ export interface TypeAnalysis {
     readonly methodReads: ReadonlyMap<MemberExpression, MethodSource>
     /** Each `.length` read of a string or a list: Luau's `#`. */
     readonly lengths: ReadonlySet<MemberExpression>
+    /** Each call of a function that returns several values (`() => ...[A,
+     *  B]`), and those values as a list. Its `typeOf` is its first value,
+     *  which is what it is anywhere but in a list — an array's elements, a
+     *  call's arguments, a `return` — where it is all of them. */
+    readonly packs: ReadonlyMap<Expression, Type>
     /** Each `+` — or `+=` — that joins strings rather than adding numbers:
      *  `concat` where it surely does (Luau's `..`), `dynamic` where only the
      *  values can say, a side being `any` or `string | number`. One missing
@@ -1085,12 +1099,73 @@ interface AliasDef {
     library?: boolean
 }
 
+/** Cycles met while working a type out, across every analyzer: an import
+ *  cycle runs through several. A computation that asks, part way through,
+ *  for something whose own computation is still running further up gets
+ *  nothing for it — `unknown` where it would have been. What it finds is
+ *  right for that moment only: an alias, a name's type, a reduction worked
+ *  out between the two is remembered until the one further up, where the
+ *  cycle closes, is done — so the same type is still the same object while
+ *  it runs, which recursive types need — and then forgotten, to be worked
+ *  out again when next asked. The one where the cycle closes is kept.
+ *
+ *  `depth` counts the computations running (`enter`); `head` is the
+ *  shallowest one a cycle came back to, `Infinity` when none did; `undo`
+ *  forgets what was remembered below it. */
+const cycle = { depth: 0, head: Infinity, undo: [] as (() => void)[] }
+
+/** Start a computation: its depth, for `settled` and `leave`. */
+function enter(): number {
+    return ++cycle.depth
+}
+
+/** Whether the computation at `depth` met no cycle that closes further up:
+ *  what it found may be kept for good. */
+function settled(depth: number): boolean {
+    return cycle.head >= depth
+}
+
+/** Remember something the computation at `depth` found: for good when it is
+ *  settled, otherwise until the cycle it met closes. */
+function remember(depth: number, write: () => void, forget: () => void): void {
+    write()
+    if (!settled(depth)) cycle.undo.push(forget)
+}
+
+/** End the computation at `depth`. Where a cycle closes, what was found
+ *  inside it is forgotten. */
+function leave(depth: number): void {
+    cycle.depth--
+    if (cycle.head < depth) return
+    cycle.head = Infinity
+    if (!cycle.undo.length) return
+    const undo = cycle.undo.splice(0)
+    for (let i = undo.length - 1; i >= 0; i--) undo[i]()
+}
+
+/** Run `body` as one computation, at the depth it is given. */
+function tracked<T>(body: (depth: number) => T): { value: T; depth: number } {
+    const depth = enter()
+    try {
+        return { value: body(depth), depth }
+    } finally {
+        leave(depth)
+    }
+}
+
+/** A computation asked for the one running at `depth`. */
+function meetCycle(depth: number): void {
+    if (depth < cycle.head) cycle.head = depth
+}
+
 /** A map of types where an entry can be registered before its type exists:
  *  `get` resolves it on first use. Everything else a `Map` does works as
  *  usual, so a caller cannot tell — except in what it costs. The public alias
  *  map is one, and so is `bindingType`, for the globals a library declares. */
 class LazyMap<K, V = Type> extends Map<K, V> {
     private readonly pending = new Map<K, () => V>()
+    /** The entries being resolved now, with the depth of each (`tracked`). */
+    private readonly resolving = new Map<K, number>()
 
     defer(name: K, resolve: () => V): void {
         super.delete(name)
@@ -1100,12 +1175,29 @@ class LazyMap<K, V = Type> extends Map<K, V> {
     override get(name: K): V | undefined {
         const resolved = super.get(name)
         if (resolved !== undefined) return resolved
+        const running = this.resolving.get(name)
+        if (running !== undefined) {
+            meetCycle(running)
+            return undefined
+        }
         const resolve = this.pending.get(name)
         if (!resolve) return undefined
         this.pending.delete(name)
-        const type = resolve()
-        super.set(name, type)
-        return type
+        const { value, depth } = tracked(depth => {
+            this.resolving.set(name, depth)
+            try {
+                return resolve()
+            } finally {
+                this.resolving.delete(name)
+            }
+        })
+        // Found in the middle of a cycle: resolved again once it closes.
+        remember(depth, () => super.set(name, value), () => {
+            if (super.get(name) !== value) return
+            super.delete(name)
+            if (!this.pending.has(name)) this.pending.set(name, resolve)
+        })
+        return value
     }
 
     override has(name: K): boolean {
@@ -1293,6 +1385,7 @@ class TypeAnalyzer {
     private readonly methodSources = new Map<MethodCallExpression, MethodSource>()
     private readonly methodReads = new Map<MemberExpression, MethodSource>()
     private readonly lengths = new Set<MemberExpression>()
+    private readonly packs = new Map<Expression, Type>()
     private readonly joins = new Map<BinaryExpression | CompoundAssignmentStatement, "concat" | "dynamic">()
     /** The `n + 1` that `n++` is: an increment, which a string has none of. */
     private readonly increments = new WeakSet<Expression>()
@@ -1460,6 +1553,7 @@ class TypeAnalyzer {
             methodSources: this.methodSources,
             methodReads: this.methodReads,
             lengths: this.lengths,
+            packs: this.packs,
             joins: this.joins,
             typeofTables: this.typeofTables,
             unreachable: [...this.unreachable.values()],
@@ -2815,6 +2909,23 @@ class TypeAnalyzer {
     private checkReturn(stmt: ReturnStatement, declared: Type | undefined, actual: Type, env: FlowEnv): void {
         if (!declared || !this.emitDiagnostics) return
         if (declared.kind === "any" || declared.kind === "unknown" || this.namesNothing(declared)) return
+        if (isPack(declared) || isPack(actual)) {
+            const given = actual === BARE_RETURN ? pack(tuple([])) : actual
+            if (isAssignable(given, declared)) return
+            const count = (t: Type): number | undefined => {
+                const list = this.expand(returnedList(t))
+                return list.kind === "tuple" && !list.rest && !hasSpread(list) ? list.elements.length : undefined
+            }
+            const have = count(given), want = count(declared)
+            this.diagnostics.push({
+                node: stmt,
+                message: `Type '${briefType(given)}' is not assignable to '${briefType(declared)}'`
+                    + (have !== undefined && want !== undefined && have !== want
+                        ? `: it returns ${have} value${have === 1 ? "" : "s"} where ${want} ${want === 1 ? "is" : "are"} expected`
+                        : ""),
+            })
+            return
+        }
         const source = stmt.argument
         const fits = source
             ? this.fitsAnnotation(source, declared, actual, env)
@@ -2837,6 +2948,7 @@ class TypeAnalyzer {
         // `function f(): v is T` need no value of their own.
         if (func.predicate) return
         if (declared.kind === "any" || declared.kind === "unknown" || declared.kind === "never") return
+        if (isPack(declared) && isAssignable(tuple([]), returnedList(declared))) return
         if (isAssignable(nilType, declared) || this.namesNothing(declared)) return
         let found = false
         const walk = (statements: readonly Statement[]): void => {
@@ -3097,6 +3209,33 @@ class TypeAnalyzer {
     // TypeNode -> Type
     // --------------------------------------------------------
 
+    private readonly reportedPacks = new WeakSet<TypeNode>()
+
+    /** A return type `...T`: the values of the list `T`. Anything but a list
+     *  is one value, said as one. */
+    private packType(node: Extract<TypeNode, { type: "RestTypeNode" }>): Type {
+        const list = this.resolveType(node.typeAnnotation)
+        const isList = (raw: Type, depth = 0): boolean => {
+            const t = this.expand(raw)
+            if (depth > 8) return true
+            if (t.kind === "union") return t.types.every(m => isList(m, depth + 1))
+            if (t.kind === "typeParam") return !t.constraint || isList(t.constraint, depth + 1)
+            return t.kind === "tuple" || t.kind === "array" || t.kind === "any" || t.kind === "unknown"
+                || t.kind === "conditional" || t.kind === "indexedAccess" || t.kind === "mapped" || t.kind === "infer"
+        }
+        if (!isList(list)) {
+            if (this.emitDiagnostics && !this.reportedPacks.has(node)) {
+                this.reportedPacks.add(node)
+                this.diagnostics.push({
+                    node,
+                    message: `Several values are the places of a list, '...[A, B]', and '${briefType(list)}' is not one: one value is written without '...'`,
+                })
+            }
+            return list
+        }
+        return pack(list)
+    }
+
     private resolveType(node: TypeNode): Type {
         const type = this.resolveTypeNode(node)
         // Record what each annotation means, for tooling — but not while
@@ -3210,10 +3349,13 @@ class TypeAnalyzer {
                 const made = arrayOf(this.resolveType(node.element))
                 return node.isReadonly ? { ...made, readonly: true } : made
             }
-            case "RestTypeNode":
+            case "RestTypeNode": {
+                // A return type `...[A, B]`: several values.
+                if (node.pack) return this.packType(node)
                 // Only meaningful as a tuple's element, where the tuple lays
                 // it out; anywhere else it reads as what it spreads.
                 return this.resolveType(node.typeAnnotation)
+            }
             case "TupleTypeNode": {
                 if (node.elements.some(e => e.type === "RestTypeNode")) {
                     const elements = node.elements.map(e => e.type === "RestTypeNode"
@@ -3412,13 +3554,20 @@ class TypeAnalyzer {
         const cached = this.reduceCache.get(t)
         if (cached !== undefined) return cached
         this.reduceDepth++
+        const depth = enter()
         try {
             const result = this.reduceTypeInner(t)
             // A `keyof` still deferred here may only be waiting for its target
             // to finish resolving; caching it would keep it deferred for good.
-            if (result.kind !== "keyof") this.reduceCache.set(t, result)
+            // One reduced in the middle of a cycle is kept until it closes.
+            if (result.kind !== "keyof") {
+                remember(depth, () => this.reduceCache.set(t, result), () => {
+                    if (this.reduceCache.get(t) === result) this.reduceCache.delete(t)
+                })
+            }
             return result
         } finally {
+            leave(depth)
             this.reduceDepth--
         }
     }
@@ -3462,6 +3611,7 @@ class TypeAnalyzer {
                     return this.applyIntrinsic(ref.name, ref.typeArguments[0]) ?? ref
                 }
                 case "spread": return spread(this.reduceType(this.expand(t.type)))
+                case "pack": return pack(this.reduceType(t.list))
                 case "conditional": return this.reduceConditional(t)
                 case "mapped": return this.reduceMapped(t)
                 case "union": return union(t.types.map(m => this.reduceType(m)))
@@ -3759,6 +3909,7 @@ class TypeAnalyzer {
                 return t.readonly ? { ...made, readonly: true } : made
             }
             case "spread": return spread(this.stripInfer(t.type, bindings))
+            case "pack": return pack(this.stripInfer(t.list, bindings))
             case "tuple": {
                 const made = tuple(t.elements.map(e => this.stripInfer(e, bindings)), t.rest && this.stripInfer(t.rest, bindings))
                 return t.readonly ? { ...made, readonly: true } : made
@@ -4207,6 +4358,15 @@ class TypeAnalyzer {
                     this.loops.set(stmt, { walks: "iteration", viaIter: false })
                 } else {
                     const [item, form] = this.iterationOf(stmt.iterator, sourceType)
+                    // Each step's values are taken by Luau's own loop
+                    // variables: how many it needs, the pattern says when
+                    // the values do not.
+                    if (form.values === "unknown" && !(stmt.variable.type === "ArrayPattern" && !stmt.variable.rest) && this.emitDiagnostics) {
+                        this.diagnostics.push({
+                            node: stmt.iterator,
+                            message: `Each step hands out '${briefType(item)}', a number of values not known: take them apart in the loop, 'for (const [a, b] of ...)'`,
+                        })
+                    }
                     // A `const` item is what the source holds, as narrow as it
                     // is — `as const` names stay names, as in TypeScript's
                     // `for (const x of xs)`; a `let` one may be assigned, and widens.
@@ -4232,7 +4392,7 @@ class TypeAnalyzer {
                     && returned.elements.length && !returned.elements.some(el => el.type === "SpreadElement")) {
                     this.tupleArrays.set(returned, tuple(returned.elements.map(() => unknownType)))
                 }
-                const actual = stmt.argument ? this.infer(stmt.argument, env) : nilType
+                const actual = this.returnedBy(stmt, env)
                 this.checkReturn(stmt, declared, actual, env)
                 if (this.returnTypes) this.returnTypes.push(actual)
                 return
@@ -4744,12 +4904,20 @@ class TypeAnalyzer {
         env: FlowEnv,
         explicit?: readonly Type[],
     ): Type[] {
-        const expected = this.expectedArguments(written, fns as FunctionType[], selfOf)
-        written.forEach((a, i) => this.applyContext(a, expected[i]))
-        const waits = written.map((a, i) => this.waitsOnInference(a, expected[i]))
-        if (!waits.some(Boolean)) return written.map(a => this.infer(a, env))
+        // Read in order: where an argument lands depends on how many values
+        // the ones before it hand over — a call returning several fills a
+        // parameter with each.
+        const expected: (Type | undefined)[] = []
+        const waits: boolean[] = []
+        const argTypes: Type[] = []
+        written.forEach((a, i) => {
+            expected[i] = this.expectedArguments(written, fns as FunctionType[], selfOf, i)
+            this.applyContext(a, expected[i])
+            waits[i] = this.waitsOnInference(a, expected[i])
+            argTypes[i] = waits[i] ? this.quietly(() => this.infer(a, env)) : this.infer(a, env)
+        })
+        if (!waits.some(Boolean)) return argTypes
 
-        const argTypes = written.map((a, i) => (waits[i] ? this.quietly(() => this.infer(a, env)) : this.infer(a, env)))
         const spread = this.spreadOf(written, selfOf(fns[0]))
         // The quiet read is only a shape: `v => v ~= nil` read with `v: any`
         // guards nothing, yet fits `(value: T) => value is S` once `T` is
@@ -4764,7 +4932,8 @@ class TypeAnalyzer {
             if (!waits[i]) return
             if (picked && subst) {
                 const self = selfOf(picked)
-                const declared = i + self < picked.params.length ? picked.params[i + self].type : picked.varargs
+                const at = this.placeOf(written, i) + self
+                const declared = at < picked.params.length ? picked.params[at].type : picked.varargs
                 if (declared) this.applyContext(a, this.reduceType(substitute(this.boundOf(declared) ?? declared, subst)))
             }
             argTypes[i] = this.infer(a, env)
@@ -4823,10 +4992,55 @@ class TypeAnalyzer {
         }
     }
 
+    /** What a `return` hands back: one value, or several — `return ...list`
+     *  the list's places, and `return f()` of a function returning several
+     *  all of them. A bare `return`, nothing (`BARE_RETURN`). */
+    private returnedBy(stmt: ReturnStatement, env: FlowEnv): Type {
+        const argument = stmt.argument
+        if (!argument) return BARE_RETURN
+        if (argument.type !== "SpreadElement") {
+            const value = this.infer(argument, env)
+            const list = this.packs.get(argument)
+            return list ? pack(list) : value
+        }
+        // `return ...[a, b]` is the places written, however many: a literal
+        // list is read as the tuple it is, unless the function says what it
+        // wants of it.
+        const literals = (e: Expression): ArrayExpression[] => {
+            const inner = unwrapParens(e)
+            if (inner.type === "ArrayExpression") return [inner]
+            if (inner.type === "IfElseExpression") return [...inner.clauses.map(c => c.body), inner.alternate].flatMap(literals)
+            return []
+        }
+        for (const literal of literals(argument.argument)) {
+            if (literal.elements.length && !literal.elements.some(el => el.type === "SpreadElement")) {
+                this.tupleArrays.set(literal, tuple(literal.elements.map(() => unknownType)))
+            }
+        }
+        const read = this.infer(argument.argument, env)
+        if (this.includesNil(read)) this.reportNilSpread(argument.argument)
+        const list = withoutNil(read)
+        this.typeOf.set(argument, this.spreadElement(list) ?? anyType)
+        if (this.spreadList(list) === undefined && this.emitDiagnostics) {
+            this.diagnostics.push({
+                node: argument,
+                message: `Only a list can be returned as several values, and '${formatType(list)}' is not one`,
+            })
+            return anyType
+        }
+        return pack(list)
+    }
+
     private applyContext(expr: Expression, expected: Type | undefined): void {
         let e = expr
         while (e.type === "ParenthesizedExpression") e = e.expression
         if (!expected) return
+        // `return ...[a, b]` where the function wants several values: the
+        // list is wanted as their list. One value is wanted as the first.
+        if (isPack(expected)) {
+            if (e.type === "SpreadElement") return this.applyContext(e.argument, returnedList(expected))
+            return this.applyContext(expr, this.firstOfList(returnedList(expected)))
+        }
         // What belongs here, for whoever asks — an editor completing a string
         // inside `const mode: Mode = "|"` reads this.
         this.expectedTypeOf.set(expr, expected)
@@ -4979,15 +5193,29 @@ class TypeAnalyzer {
     }
 
     /** The parameter type each written argument lands on, across `fns`. */
+    /** The parameter the argument written `j`th lands on, counted from the
+     *  first: each argument before it one, and a spread tuple, or a call
+     *  returning a known number of values, as many as it hands over. */
+    private placeOf(written: readonly Expression[], j: number): number {
+        let at = 0
+        for (let k = 0; k < j; k++) {
+            const fixed = this.fixedSpread(written[k])
+            at += fixed?.length === 1 ? fixed[0].length : 1
+        }
+        return at
+    }
+
     private expectedArguments(
         written: readonly Expression[],
         fns: FunctionType[],
         selfOf: (f: FunctionType) => number,
-    ): (Type | undefined)[] {
-        return written.map((_, j) => {
+        j: number,
+    ): Type | undefined {
+        {
+            const place = this.placeOf(written, j)
             const candidates: Type[] = []
             for (const f of fns) {
-                const i = j + selfOf(f)
+                const i = place + selfOf(f)
                 const declared = i < f.params.length ? f.params[i].type : f.varargs
                 // Before inference, `boundParams` substitutes unconstrained T
                 // with any. Keep a structural parameter's real generic shape
@@ -4999,7 +5227,7 @@ class TypeAnalyzer {
                 if (param) candidates.push(param)
             }
             return candidates.length ? union(candidates) : undefined
-        })
+        }
     }
 
     /** Synthesize a type from a destructuring pattern used without an
@@ -5498,8 +5726,9 @@ class TypeAnalyzer {
         for (const f of fns) paramsOf.set(f, this.paramsAsCalled(f, argsOf(f)))
         written.forEach((arg, j) => {
             const candidates: Type[] = []
+            const place = this.placeOf(written, j)
             for (const f of fns) {
-                const i = j + selfOf(f)
+                const i = place + selfOf(f)
                 const params = paramsOf.get(f)!
                 const param = i < params.length ? params[i]
                     : f.restIsWhole ? this.restParamAsCalled(f, argsOf(f), i)
@@ -5594,7 +5823,7 @@ class TypeAnalyzer {
             if (containsTypeParam(expected) || expected.kind === "any" || expected.kind === "unknown") continue
             if (isAssignable(arg, expected) || isAssignable(widen(arg), expected)) continue
             this.diagnostics.push({
-                node: written[i - self] ?? call,
+                node: this.writtenAt(written, i - self) ?? call,
                 message: `Argument of type '${formatType(arg)}' is not assignable to parameter of type '${briefType(expected)}'`
                     + this.explainMismatch(arg, expected),
             })
@@ -6082,7 +6311,7 @@ class TypeAnalyzer {
                 // A body with no `return` the walk reached still has its
                 // `return`s read where they stand, as below.
                 returns = visited.length
-                    ? union([...visited])
+                    ? this.joinReturns([...visited])
                     : this.withVarargs(func, () => this.silently(() => this.inferReturnType(func.body, bodyEnv)))
             } else {
                 // Walk the body once, silently, so locals have types before the
@@ -6099,7 +6328,7 @@ class TypeAnalyzer {
                     this.collectReturns(collected, () => this.preVisitBody(func.body, bodyEnv))
                     // A body too deep for the pre-visit collected nothing:
                     // read its `return`s where they stand instead.
-                    return collected.length ? union(collected) : this.inferReturnType(func.body, bodyEnv)
+                    return collected.length ? this.joinReturns(collected) : this.inferReturnType(func.body, bodyEnv)
                 }))
             }
             } finally {
@@ -6443,6 +6672,22 @@ class TypeAnalyzer {
         // `[step, state, first]` an iteration is.
         const handsOut = (t: Type, viaIter: boolean): [Type, LoopForm] | undefined => {
             const x = this.expand(t)
+            if (x.kind === "function" && isPack(x.returns)) {
+                // Each step's values, the loop ending where the first is nil.
+                // A way of answering whose first value is only ever `nil` is
+                // the end, not an item.
+                const item = (m: Type): Type => {
+                    const e = this.expand(m)
+                    if (e.kind === "union") return union(e.types.map(item))
+                    if (e.kind !== "tuple" || !e.elements[0] || e.elements[0].kind === "spread") return e
+                    const first = withoutNil(e.elements[0])
+                    return first.kind === "never" ? neverType : tupleMeta(tuple([first, ...e.elements.slice(1)], e.rest), e)
+                }
+                const each = item(returnedList(x.returns))
+                const ways = this.fixedTuples(each)
+                const values = ways?.length === 1 ? ways[0].length : "unknown"
+                return [each, { walks: "function", viaIter, values }]
+            }
             if (x.kind === "function") return [withoutNil(this.expand(x.returns)), { walks: "function", viaIter }]
             const step = this.iterationTriple(x)
             if (step) return [withoutNil(this.expand(step.returns)), { walks: "iteration", viaIter }]
@@ -6497,7 +6742,7 @@ class TypeAnalyzer {
         const walk = (block: Block): void => {
             for (const s of block.statements) {
                 if (s.type === "ReturnStatement") {
-                    returns.push(s.argument ? this.infer(s.argument, env) : nilType)
+                    returns.push(this.returnedBy(s, env))
                 } else if (s.type === "IfStatement") {
                     for (const c of s.clauses) walk(c.body)
                     if (s.alternate) walk(s.alternate)
@@ -6514,7 +6759,7 @@ class TypeAnalyzer {
             }
         }
         walk(body)
-        return returns.length ? union(returns) : nilType
+        return returns.length ? this.joinReturns(returns) : nilType
     }
 
     // --------------------------------------------------------
@@ -6526,7 +6771,7 @@ class TypeAnalyzer {
      *  `infer` would have widened it to an array type). */
     private fitsAnnotation(init: Expression, declared: Type, inferred: Type, env: FlowEnv): boolean {
         if (declared.kind === "tuple" && init.type === "ArrayExpression" &&
-            !init.elements.some(e => e.type === "SpreadElement")) {
+            !init.elements.some(e => this.isSpreadArg(e))) {
             // As many as it names — those it may leave out aside — or, with a
             // rest, at least that many, the others each one of the rest.
             const fits = declared.rest
@@ -6771,6 +7016,7 @@ class TypeAnalyzer {
 
         const resolving = this.resolvingAliases.has(t.name)
         this.resolvingAliases.add(t.name)
+        const depth = enter()
         try {
             const r = def.params.length
                 ? this.instantiateAlias(def, t.typeArguments)
@@ -6794,9 +7040,13 @@ class TypeAnalyzer {
                 : shape || ((r.kind === "conditional" || r.kind === "mapped" || r.kind === "indexedAccess") && containsTypeParam(r))
                     ? withAliasName(r, formatType(t), t)
                     : r
-            this.expandCache.set(key, named)
+            // Expanded in the middle of a cycle: expanded again once it closes.
+            remember(depth, () => this.expandCache.set(key, named), () => {
+                if (this.expandCache.get(key) === named) this.expandCache.delete(key)
+            })
             return named
         } finally {
+            leave(depth)
             if (!resolving) this.resolvingAliases.delete(t.name)
         }
     }
@@ -7488,9 +7738,59 @@ class TypeAnalyzer {
     // --------------------------------------------------------
 
     private infer(expr: Expression, env: FlowEnv): Type {
-        const t = this.inferInner(expr, env)
+        let t = this.inferInner(expr, env)
+        // A call of a function that returns several values is its first one,
+        // as a value; a list reads all of them from `packs`.
+        if ((expr.type === "CallExpression" || expr.type === "MethodCallExpression") && isPack(t)) {
+            const list = returnedList(t)
+            this.packs.set(expr, list)
+            t = this.firstOfList(list)
+        } else if (expr.type === "CallExpression" || expr.type === "MethodCallExpression") {
+            this.packs.delete(expr)
+        }
         this.typeOf.set(expr, t)
         return t
+    }
+
+    /** The first value of a list of values: what a call returning them is,
+     *  read as one value. A place that may be missing may be `nil`. */
+    private firstOfList(raw: Type, depth = 0): Type {
+        if (depth > 8) return unknownType
+        const t = this.expand(raw)
+        switch (t.kind) {
+            case "tuple": {
+                const first = t.elements[0]
+                if (!first) return t.rest ? optional(t.rest) : nilType
+                if (first.kind === "spread") return optional(this.spreadElement(first.type) ?? unknownType)
+                return minLengthOf(t) === 0 ? optional(first) : first
+            }
+            case "array": return optional(t.element)
+            case "union": return union(t.types.map(m => this.firstOfList(m, depth + 1)))
+            case "any": return anyType
+            case "typeParam": return t.constraint ? this.firstOfList(t.constraint, depth + 1) : unknownType
+            default: return unknownType
+        }
+    }
+
+    /** The values a list hands over where a list takes them all: `...xs`,
+     *  or a call that returns several values. */
+    private spreadListOf(arg: Expression): Type | undefined {
+        if (arg.type === "SpreadElement") return this.typeOf.get(arg.argument)
+        return this.packs.get(arg)
+    }
+
+    /** Is `arg` read as several values where a list takes it — a spread, or
+     *  a call returning several values? */
+    private isSpreadArg(arg: Expression): boolean {
+        return arg.type === "SpreadElement" || this.packs.has(arg)
+    }
+
+    /** What the values a function returns are, joined: several values when
+     *  any `return` hands back several — each one a list, a plain `return`
+     *  none at all — and one value otherwise. */
+    private joinReturns(returns: readonly Type[]): Type {
+        if (!returns.some(isPack)) return union([...returns])
+        return pack(union(returns.map(t => (t === BARE_RETURN ? tuple([]) : returnedList(t)))))
     }
 
     private inferInner(expr: Expression, env: FlowEnv): Type {
@@ -8539,6 +8839,14 @@ class TypeAnalyzer {
                 elems.push(...this.spreadElements(spread))
             } else {
                 const t = asConst ? this.inferAsConst(el, env) : this.infer(el, env)
+                // A call returning several values puts all of them here.
+                const values = this.packs.get(el)
+                if (values) {
+                    hadSpread = true
+                    written.push({ spread: true, type: values })
+                    elems.push(...this.spreadElements(values))
+                    continue
+                }
                 written.push({ spread: false, type: asConst ? t : this.widenUnlessAsked(t, el) })
                 elems.push(t)
             }
@@ -8631,7 +8939,24 @@ class TypeAnalyzer {
                 tail.push(...this.spreadElements(this.infer(element.argument, env)))
                 return
             }
-            const t = this.widenUnlessAsked(this.infer(element, env), element)
+            const value = this.infer(element, env)
+            const values = this.packs.get(element)
+            if (values) {
+                // Several values: each a place of its own, as long as how
+                // many is known.
+                const ways = this.fixedTuples(values)
+                if (!spread && ways?.length === 1) {
+                    for (const t of ways[0]) {
+                        if (fixed.length < wanted.elements.length) fixed.push(t)
+                        else tail.push(t)
+                    }
+                    return
+                }
+                spread = true
+                tail.push(...this.spreadElements(values))
+                return
+            }
+            const t = this.widenUnlessAsked(value, element)
             if (!spread && i < wanted.elements.length) fixed.push(t)
             else tail.push(t)
         })
@@ -10390,13 +10715,13 @@ class TypeAnalyzer {
      *  count nor the positions after it are known. A *tuple* is the exception:
      *  it holds a known value at each position, and `elements` says which. */
     private spreadOf(args: readonly Expression[], self = 0): SpreadInfo | undefined {
-        const index = args.findIndex(a => a.type === "SpreadElement")
+        const index = args.findIndex(a => this.isSpreadArg(a))
         if (index < 0) return undefined
-        const spread = args[index] as Extract<Expression, { type: "SpreadElement" }>
+        const spread = args[index]
         const fixed = this.fixedSpread(spread)
         return {
             index: index + self,
-            element: this.typeOf.get(spread) ?? unknownType,
+            element: (spread.type === "SpreadElement" ? this.typeOf.get(spread) : this.spreadElement(this.packs.get(spread)!)) ?? unknownType,
             elements: fixed?.length === 1 ? fixed[0] : undefined,
         }
     }
@@ -10412,8 +10737,8 @@ class TypeAnalyzer {
         selfOf: (f: FunctionType) => number, receiver?: Type,
     ): Type | undefined {
         const last = args[args.length - 1]
-        if (!last || last.type !== "SpreadElement" || args.slice(0, -1).some(a => a.type === "SpreadElement")) return undefined
-        const list = this.typeOf.get(last.argument)
+        if (!last || !this.isSpreadArg(last) || args.slice(0, -1).some(a => this.isSpreadArg(a))) return undefined
+        const list = this.spreadListOf(last)
         if (!list) return undefined
         // A list known place by place is read that way; one still waiting on
         // a parameter (`Args<K>`) is compared whole, as it was written.
@@ -10448,7 +10773,7 @@ class TypeAnalyzer {
         withSelf: (f: FunctionType, a: Type[]) => Type[], selfOf: (f: FunctionType) => number,
         explicit: readonly Type[] | undefined, arityFits: boolean,
     ): Type | undefined {
-        const spreads = args.filter(a => a.type === "SpreadElement")
+        const spreads = args.filter(a => this.isSpreadArg(a))
         if (!spreads.length || !spreads.every(a => this.fixedSpread(a))) return undefined
         if (spreads.every(a => this.fixedSpread(a)!.length === 1)) return undefined
         let ways: Type[][] = [[]]
@@ -10491,8 +10816,8 @@ class TypeAnalyzer {
      *  of element types per length it may have — one for a tuple, one per
      *  member for a union of tuples. `undefined` for a list of any length. */
     private fixedSpread(arg: Expression): Type[][] | undefined {
-        if (arg.type !== "SpreadElement") return undefined
-        const list = this.spreadList(this.typeOf.get(arg.argument))
+        if (!this.isSpreadArg(arg)) return undefined
+        const list = this.spreadList(this.spreadListOf(arg))
         if (!list) return undefined
         const members = list.kind === "union" ? list.types.map(m => this.expand(m)) : [list]
         if (!members.every(m => m.kind === "tuple" && !m.rest && !hasSpread(m))) return undefined
@@ -10508,7 +10833,7 @@ class TypeAnalyzer {
     /** Do every spread's places come in one known number? Then the call reads
      *  as if each spread were its elements written out. */
     private spreadsArePlaced(args: readonly Expression[]): boolean {
-        const spreads = args.filter(a => a.type === "SpreadElement")
+        const spreads = args.filter(a => this.isSpreadArg(a))
         return spreads.length > 0 && spreads.every(a => this.fixedSpread(a)?.length === 1)
     }
 
@@ -10536,8 +10861,8 @@ class TypeAnalyzer {
         let position = 0
         for (const arg of args) {
             const fixed = this.fixedSpread(arg)
-            if (arg.type === "SpreadElement" && !fixed) {
-                const list = this.spreadList(this.typeOf.get(arg.argument))
+            if (this.isSpreadArg(arg) && !fixed) {
+                const list = this.spreadList(this.spreadListOf(arg))
                 // Only a list: anything else cannot be spread at all, which
                 // is said where the spread is read.
                 const isList = list?.kind === "array" || list?.kind === "tuple" || list?.kind === "union"
@@ -10547,8 +10872,11 @@ class TypeAnalyzer {
                     this.unknownLengthReported.add(arg)
                     this.diagnostics.push({
                         node: arg,
-                        message: `A spread of '${briefType(withoutNil(this.typeOf.get(arg.argument) ?? list))}' may hold any number of values, so it can only fill a rest parameter: `
-                            + `spread a tuple of the right length to fill fixed parameters`,
+                        message: arg.type === "SpreadElement"
+                            ? `A spread of '${briefType(withoutNil(this.typeOf.get(arg.argument) ?? list))}' may hold any number of values, so it can only fill a rest parameter: `
+                                + `spread a tuple of the right length to fill fixed parameters`
+                            : `This call returns '${briefType(pack(list))}', a number of values not known, so it can only fill a rest parameter: `
+                                + `it has to be the last argument`,
                     })
                 }
             }
@@ -10567,7 +10895,7 @@ class TypeAnalyzer {
         node: Expression, fns: FunctionType[], args: readonly Expression[], argTypes: readonly Type[],
         selfArgs: number, spread: SpreadInfo | undefined,
     ): boolean {
-        const spreads = args.filter(a => a.type === "SpreadElement")
+        const spreads = args.filter(a => this.isSpreadArg(a))
         if (!spreads.length) return this.checkArity(node, fns, argTypes.length, selfArgs, undefined)
         if (!spreads.every(a => this.fixedSpread(a))) return this.checkArity(node, fns, argTypes.length, selfArgs, spread)
         let counts = new Set([0])
@@ -10584,7 +10912,7 @@ class TypeAnalyzer {
      *  `(...args: A) => A` reads `A` as the pair, not one of its values. A
      *  spread array, whose length is not known, stays one value. */
     private positional(args: readonly Expression[], argTypes: readonly Type[]): Type[] {
-        if (!args.some(a => a.type === "SpreadElement")) return [...argTypes]
+        if (!args.some(a => this.isSpreadArg(a))) return [...argTypes]
         return args.flatMap((arg, i) => {
             const fixed = this.fixedSpread(arg)
             return fixed?.length === 1 ? fixed[0] : [argTypes[i]]
@@ -10661,7 +10989,8 @@ class TypeAnalyzer {
 
     /** Declarations a reference may meet before the walk does. */
     private aheadDeclarations?: Map<BindingId, Statement>
-    private readonly computingAhead = new Set<BindingId>()
+    /** The names being read ahead now, with the depth of each (`tracked`). */
+    private readonly computingAhead = new Map<BindingId, number>()
     /** Locals whose initializer is being read, with the flow it is read in:
      *  `const c = s:Connect(function() { c:Disconnect() })` meets `c` in a
      *  function that runs later, when `c` has its value. */
@@ -10684,36 +11013,53 @@ class TypeAnalyzer {
         this.aheadDeclarations ??= this.indexAheadDeclarations()
         const local = this.initializing.get(id)
         const statement = this.aheadDeclarations.get(id) ?? local?.statement
-        if (!statement || this.computingAhead.has(id)) return undefined
-        this.computingAhead.add(id)
+        if (!statement) return undefined
+        const running = this.computingAhead.get(id)
+        if (running !== undefined) {
+            meetCycle(running)
+            return undefined
+        }
+        const { value, depth } = tracked(depth => {
+            this.computingAhead.set(id, depth)
+            try {
+                return this.declaredAheadFrom(statement, id, local?.env)
+            } finally {
+                this.computingAhead.delete(id)
+            }
+        })
+        // Worked out in the middle of a cycle: worked out again once it closes.
+        if (value) {
+            remember(depth, () => this.bindingType.set(id, value), () => {
+                if (this.bindingType.get(id) === value) this.bindingType.delete(id)
+            })
+        }
+        return value
+    }
+
+    /** What `statement` says `id` holds, read before the walk reaches it. */
+    private declaredAheadFrom(statement: Statement, id: BindingId, env: FlowEnv | undefined): Type | undefined {
         const wasEmitting = this.emitDiagnostics
         this.emitDiagnostics = false
         try {
-            let type: Type | undefined
-            if (statement.type === "ImportStatement") {
-                type = this.importedValue(statement, id)
-            } else if (statement.type === "DeclareStatement") {
-                type = this.resolveType(statement.valueType)
-            } else if (statement.type === "FunctionDeclaration") {
-                type = statement.signatures?.length
+            if (statement.type === "ImportStatement") return this.importedValue(statement, id)
+            if (statement.type === "DeclareStatement") return this.resolveType(statement.valueType)
+            if (statement.type === "FunctionDeclaration") {
+                return statement.signatures?.length
                     ? intersection(statement.signatures.map(sig => this.signatureToFnType(sig)))
                     : this.inferFunctionBody(statement.func, new Map())
-            } else if (statement.type === "ClassDeclaration") {
-                type = this.classValueType(statement)
-            } else if (statement.type === "VariableDeclaration") {
+            }
+            if (statement.type === "ClassDeclaration") return this.classValueType(statement)
+            if (statement.type === "VariableDeclaration") {
                 const target = statement.name
-                if (target.type === "IdentifierPattern" && target.typeAnnotation) {
-                    type = this.resolveType(target.typeAnnotation)
-                } else if (statement.init) {
-                    const value = this.infer(statement.init, new Map(local?.env))
-                    type = statement.kind === "const" ? value : widen(value)
+                if (target.type === "IdentifierPattern" && target.typeAnnotation) return this.resolveType(target.typeAnnotation)
+                if (statement.init) {
+                    const value = this.infer(statement.init, new Map(env))
+                    return statement.kind === "const" ? value : widen(value)
                 }
             }
-            if (type) this.bindingType.set(id, type)
-            return type
+            return undefined
         } finally {
             this.emitDiagnostics = wasEmitting
-            this.computingAhead.delete(id)
         }
     }
 

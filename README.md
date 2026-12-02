@@ -833,35 +833,71 @@ the compiler builds the class table out of (`new`, `ClassObject`,
 `ParentClass`, `__init`, `__index`, `__newindex`, `__getters`, `__setters`,
 `__dynamic`).
 
-**One value, and arrays** — tilua has no packs. A function returns one value;
-several are an array, and a tuple type says how many and of what:
+**One value, arrays, and several values** — a function returns one value,
+or several with `return ...list`. One value may be an array, and a tuple
+type says how many and of what:
 
 ```luau
 function divide(a: number, b: number): [number, number] {
-    return [a // b, a % b]
+    return [a // b, a % b]                    -- one value: the array { a // b, a % b }
 }
-
 const [quotient, remainder] = divide(7, 2)    -- taken apart
 const both = divide(7, 2)                     -- or kept: [number, number]
 ```
 
-An array is a table, at runtime as much as in the types: `return [a, b]` is
-`return { a, b }`. Where Luau answers several values — `pcall`, `string.find`,
-a Roblox method such as `FindPartOnRay` — the type library puts a function of
-its own in place of that global or method, which answers one value, as its
-type says. A signal's `Wait` is the value the signal hands over, and an array
-only when it hands over several. A tuple may end in a rest,
-`[string, ...number[]]`: that many, then any number more.
-
-A declaration and an assignment take one value, and a call is one value
-wherever it is written — an argument, a `return`. Luau's `local a, b = 1, 2`
-is an error that says to write `const [a, b] = [1, 2]`. Where a Luau function
-answers several values and nothing gathers them, ask for all of them by making
-the call an array's last element:
+Several values are written as the spread of a list, and typed as one with
+`...` in front, in a return type only:
 
 ```luau
-const [a, b] = [require(module)]    -- { require(module) }: every value
+function bounds(xs: number[]): ...[number, number] {
+    return ...[math.min(...xs), math.max(...xs)]   -- return min, max
+}
+const onReady = (): ...[boolean, string] => ...[true, "ok"]
 ```
+
+`return ...[a, b]` is Luau's `return a, b`, with no table; a literal list
+after `...` is read as the tuple it is, so `return ...[1, "a"]` makes the
+function `() => ...[number, string]`. `return ...xs` hands back what `xs`
+holds (a tuple, every place of it). A function whose `return`s hand back
+several values in one and one value in another returns either: one value is
+a list of one, `...[A, B] | [C]`, and a bare `return` none at all, `...[]`.
+
+Several values are never one value to hold. A call of such a function is
+all of its values in a list — an array's elements, a call's arguments, a
+`return` — wherever in it the call is, and its first value anywhere else:
+
+```luau
+const all = [bounds(xs)]            -- [number, number]
+const more = [0, bounds(xs), 9]     -- [number, number, number, number]
+const low = bounds(xs)              -- number: the first value
+print(bounds(xs))                   -- print(min, max)
+function again() { return bounds(xs) }   -- () => ...[number, number]
+const one = [(bounds(xs))]          -- in parentheses, the first value
+const [a, b] = [bounds(xs)]         -- taken apart from the list
+const [c, d] = bounds(xs)           -- error: 'number' cannot be destructured
+```
+
+A call's arguments are matched to its parameters place by place, each value
+one place: after `f(bounds(xs), ` comes `f`'s third parameter. A call whose
+number of values is not known (`...number[]`) can only end the arguments,
+filling a rest parameter. A function returning several values fits a
+function type only where as many are wanted — `() => ...[A, B]` is no
+`() => A`, write `() => (f())` for the first one — while one value fits
+`...[A, B?]`, the rest being `nil`. `<R extends unknown[]>(f: () => ...R)`
+reads `R` as the list of what `f` returns.
+
+Where Luau answers several values — `pcall`, `string.find`, a Roblox method
+such as `FindPartOnRay` — the type library puts a function of its own in
+place of that global or method, which answers one value, as its type says. A
+signal's `Wait` is the value the signal hands over, and an array only when it
+hands over several. A tuple may end in a rest, `[string, ...number[]]`: that
+many, then any number more.
+
+A declaration and an assignment take one value. Luau's `local a, b = 1, 2`
+is an error that says to write `const [a, b] = [1, 2]`, and `return a, b`
+one that says to write `return ...[a, b]`. A call whose type says it returns
+one value is one value wherever it is written — an argument, a `return`, an
+array's last element — even where the Luau function behind it answers more.
 
 **A loop takes one value too** — `for (const item of source)`, and several are
 an array the pattern takes apart:
@@ -879,6 +915,12 @@ called until it answers `nil`; or an iteration — `[step, state, first]`, what
 it. An object says how it is walked with `__iter`, which answers one of those
 two. `for (k, v of ...)` and `for (x of f, s, v)` are Luau's packs, and are
 syntax errors.
+
+An iterator function that hands out several values each step (`() =>
+...[K, V] | [nil]`) is walked by Luau's own `for k, v in step`: the item is
+those values as a list, and a pattern takes them apart with no table in
+between. Kept whole, `for (const pair of step)`, the list is made in the
+body. When how many is not known, the loop has to take them apart.
 
 `for (const key in table)` walks a table's keys, as TypeScript's does: a
 list's positions, a record's property names, an indexer's key type. It is
@@ -938,7 +980,8 @@ spawn(function(n: number) { print(n) }, "no")    -- '"no"' is not a number
 ```
 
 **Spreads** — `...xs` puts what an array holds into a call's arguments or an
-array literal, as JavaScript does. A list of values — a declaration's, an
+array literal, as JavaScript does, or hands it back as several values from a
+`return`. A list of values — a declaration's, an
 assignment's — takes one value per name; take an array apart with a
 destructuring instead.
 
