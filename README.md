@@ -618,6 +618,31 @@ has (`{ Name: string }`). It is not a table, though, so `typeof part` is
 `"Instance"`, as the library's `TypeofNames` says, not `"object"`. Members are inherited, and a subclass
 may narrow one (`Parent: SomeFolder`).
 
+A declared class may be generic, for a value the program chooses — what an
+`ObjectValue` holds, what a `BindableEvent` carries:
+
+```luau
+declare class ObjectValue<T extends Instance = Instance> extends ValueBase {
+    Value: T | nil,
+    Changed: RBXScriptSignal<[T | nil]>,
+}
+declare class PartValue extends ObjectValue<Part> { }   -- extending one fixes it
+
+const ref = holder as ObjectValue<Model>
+const model = ref.Value                                  -- Model | nil
+```
+
+Its name without arguments takes the defaults: `ObjectValue` is
+`ObjectValue<Instance>`. Each parameter varies the way the members use it, as
+TypeScript works it out: one only read out of the class — a property's type,
+what a function returns — is covariant, so an `ObjectValue<Model>` is an
+`ObjectValue`; one only taken in by a function a property holds is
+contravariant; one both ways invariant. A method's own parameters — a
+function whose first is `self` — say nothing, as TypeScript's methods do, so
+`Fire(self, ...args: A)` leaves `BindableEvent<A>` covariant. An argument of
+`any`, `any[]` or `[...any]` fits either way: a `BindableEvent<[number]>` is
+a `BindableEvent` (whose `A` is `any[]`).
+
 **`class ... { }`** — a class written in code, rather than declared in a
 definitions file. It is sugar over the Lua idiom, and the shape it stands for
 is exactly that one: the class is a single table holding the methods and the

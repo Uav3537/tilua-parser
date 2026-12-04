@@ -10,7 +10,7 @@ import { LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeS
 import { preludeProgram } from "./prelude"
 import { standardLibrary } from "./standardLibrary"
 import {
-    type Type, type ObjectProperty, type ObjectType, type FunctionType, type TypePredicate, type ClassInfo,
+    type Type, type ObjectProperty, type ObjectType, type FunctionType, type TypePredicate, type ClassInfo, type ClassVariance,
     type GenericRefType, type IntersectionType, type TypeOrigin, objectKeywordType,
     anyType, unknownType, declaredUnknownType, neverType, nilType, voidType, booleanType, numberType, stringType, threadType, bufferType,
     primitive, literal, arrayOf, mappedList, tuple, tupleMembers, spread, hasSpread, objectType, fn, union, intersection, optional,
@@ -1820,7 +1820,7 @@ class TypeAnalyzer {
                 })
             }
             if (stmt.type === "DeclareClassStatement") {
-                this.aliasDefs.set(stmt.name.name, { params: [], node: stmt.body, class: stmt })
+                this.aliasDefs.set(stmt.name.name, { params: stmt.generics, node: stmt.body, class: stmt })
             }
             // A class declares a type as well as a value: the name of the
             // class is the type of its instances.
@@ -1907,6 +1907,20 @@ class TypeAnalyzer {
         const superclass = !cyclic && ancestors.length > 1
             ? this.aliasDefs.get(ancestors[1])?.class
             : undefined
+        // A generic base — `extends Base<T>`, or a generic class named bare,
+        // which takes its defaults — is that base instantiated; any other is
+        // the one type its declaration has.
+        const genericBase = superclass !== undefined &&
+            (superclass.generics.length > 0 || stmt.superclass!.typeArguments.length > 0)
+        let baseType: ObjectType | undefined
+        const base = (): ObjectType | undefined => {
+            if (baseType || !superclass) return baseType
+            if (!genericBase) return (baseType = this.classType(superclass))
+            const resolved = this.withTypeParams(stmt.generics, () => this.resolveType(stmt.superclass!))
+            // Still a reference while the base is being resolved: asked again
+            if (resolved.kind === "object" && resolved.class) baseType = resolved
+            return baseType
+        }
 
         type Members = { properties: Map<string, ObjectProperty>; indexer: ObjectType["indexer"] }
         let own: ObjectType | undefined
@@ -1915,7 +1929,7 @@ class TypeAnalyzer {
             if (own || resolvingOwn) return own
             resolvingOwn = true
             try {
-                own = this.resolveType(stmt.body) as ObjectType
+                own = this.withTypeParams(stmt.generics, () => this.resolveType(stmt.body)) as ObjectType
             } finally {
                 resolvingOwn = false
             }
@@ -1928,26 +1942,186 @@ class TypeAnalyzer {
             if (complete) return complete
             const mine = ownMembers()
             if (!mine) return undefined
-            const base: Members | undefined = superclass ? this.classMembers.get(this.classType(superclass))?.() : undefined
-            if (superclass && !base) return undefined
+            const baseOf = base()
+            const inherited: Members | undefined = baseOf ? this.classMembers.get(baseOf)?.() : undefined
+            if (superclass && !inherited) return undefined
             return (complete = {
-                properties: new Map([...(base?.properties ?? []), ...mine.properties]),
-                indexer: mine.indexer ?? base?.indexer,
+                properties: new Map([...(inherited?.properties ?? []), ...mine.properties]),
+                indexer: mine.indexer ?? inherited?.indexer,
             })
         }
 
-        const shown = name.startsWith(TREE_CLASS_PREFIX) ? superclass?.name.name : undefined
-        const type = { kind: "object", name, class: { name, superclass: superclass?.name.name, ancestors, ...(shown ? { shown } : {}) } } as unknown as ObjectType
+        // Its own parameters stand for themselves until something instantiates
+        // them: `ObjectValue<T>` is what its own members see.
+        const ownArguments: readonly Type[] = stmt.generics.map(p => typeParam(p.name))
+        let variance: readonly ClassVariance[] | undefined
+        const varianceOf = (): readonly ClassVariance[] | undefined => {
+            if (variance) return variance
+            const mine = ownMembers()
+            if (!mine) return undefined
+            return (variance = this.measureVariance(mine, stmt.generics.map(p => p.name)))
+        }
+        let info: ClassInfo | undefined
+        const classInfo = (): ClassInfo => {
+            if (info) return info
+            const baseOf = genericBase ? base() : undefined
+            const typeArguments = new Map<string, readonly Type[]>(baseOf?.class?.typeArguments ?? [])
+            if (ownArguments.length) typeArguments.set(name, ownArguments)
+            const made: ClassInfo = {
+                name,
+                superclass: superclass?.name.name,
+                ancestors,
+                ...(typeArguments.size ? { typeArguments } : {}),
+                ...(ownArguments.length ? { variance: varianceOf } : {}),
+                ...(name.startsWith(TREE_CLASS_PREFIX) && superclass ? { shown: superclass.name.name } : {}),
+            }
+            // A generic base not yet resolved leaves its arguments out: asked again
+            if (!genericBase || baseOf) info = made
+            return made
+        }
+        const type = { kind: "object", name } as unknown as ObjectType
         Object.defineProperties(type, {
             properties: { enumerable: true, get: () => members()?.properties ?? own?.properties ?? new Map() },
             indexer: { enumerable: true, get: () => members()?.indexer ?? own?.indexer },
+            class: { enumerable: true, get: classInfo },
         })
+        if (stmt.generics.length) type.instantiate = subst => this.instantiateDeclaredClass(stmt, subst)
         this.classTypes.set(stmt, type)
         this.classMembers.set(type, members)
         // A class declared in the file being analysed is resolved now, so its
         // members' annotations are recorded for hover like any other type.
         if (this.program.body.statements.includes(stmt)) ownMembers()
         return type
+    }
+
+    /** `ObjectValue<Part>`: the class with its arguments in its members, read
+     *  as lazily as the class itself — the members of a class an engine
+     *  declares are many, and few are ever read. One type per class and
+     *  arguments, so every mention of `ObjectValue<Part>` is the same. */
+    private readonly declaredInstances = new Map<string, ObjectType>()
+
+    private instantiateDeclaredClass(stmt: DeclareClassStatement, subst: Map<string, Type>): ObjectType {
+        const generic = this.classType(stmt)
+        const args = stmt.generics.map(p => subst.get(p.name) ?? unknownType)
+        // Its own parameters, as its own members name it: the class itself
+        if (args.every((a, i) => a.kind === "typeParam" && a.name === stmt.generics[i].name)) return generic
+        const key = `${stmt.name.name}<${args.map(typeKey).join(",")}>`
+        const cached = this.declaredInstances.get(key)
+        if (cached) return cached
+        type Members = { properties: Map<string, ObjectProperty>; indexer: ObjectType["indexer"] }
+        let complete: Members | undefined
+        const members = (): Members | undefined => {
+            if (complete) return complete
+            const all = this.classMembers.get(generic)?.()
+            if (!all) return undefined
+            const properties = new Map<string, ObjectProperty>()
+            // Reduced as an alias's body is: a conditional over an argument
+            // now known is what it says
+            const fill = (t: Type): Type => this.reduceType(substitute(t, subst))
+            for (const [k, v] of all.properties) properties.set(k, { ...v, type: fill(v.type) })
+            return (complete = {
+                properties,
+                indexer: all.indexer && { key: fill(all.indexer.key), value: fill(all.indexer.value) },
+            })
+        }
+        const classInfo = (): ClassInfo => {
+            const info = generic.class!
+            return {
+                ...info,
+                typeArguments: info.typeArguments && new Map(
+                    [...info.typeArguments].map(([name, list]) => [name, list.map(a => substitute(a, subst))])),
+            }
+        }
+        const type = { kind: "object", name: generic.name } as unknown as ObjectType
+        Object.defineProperties(type, {
+            properties: { enumerable: true, get: () => members()?.properties ?? new Map() },
+            indexer: { enumerable: true, get: () => members()?.indexer },
+            class: { enumerable: true, get: classInfo },
+        })
+        // Filled in again: its arguments with `outer` in them
+        type.instantiate = outer => this.instantiateDeclaredClass(stmt,
+            new Map(stmt.generics.map((p, i) => [p.name, substitute(args[i], outer)])))
+        this.declaredInstances.set(key, type)
+        this.classMembers.set(type, members)
+        return type
+    }
+
+    /** How each of a generic class's parameters may vary, read off its own
+     *  members as TypeScript reads it: a parameter only read out of the class
+     *  (a property's type, what a function returns) is covariant, one only
+     *  taken in (a function's parameter) contravariant, one both ways
+     *  invariant, one in neither unused. A method — a function whose first
+     *  parameter is `self` — takes its parameters bivariantly, as TypeScript's
+     *  methods do, so they say nothing: `Fire(self, ...args: A)` does not make
+     *  `BindableEvent<A>` contravariant. */
+    private measureVariance(own: ObjectType, names: readonly string[]): ClassVariance[] {
+        const seen = new Map<string, Set<1 | -1>>(names.map(n => [n, new Set()]))
+        const visited = new Set<Type>()
+        const walk = (t: Type | undefined, polarity: 1 | -1, depth: number): void => {
+            if (!t || depth > 12) return
+            switch (t.kind) {
+                case "typeParam":
+                    seen.get(t.name)?.add(polarity)
+                    return
+                case "genericRef": {
+                    const expanded = this.expand(t)
+                    if (expanded.kind === "genericRef") {
+                        // Not to be seen through: its arguments could be used
+                        // either way
+                        for (const a of t.typeArguments) {
+                            walk(a, polarity, depth + 1)
+                            walk(a, polarity === 1 ? -1 : 1, depth + 1)
+                        }
+                        return
+                    }
+                    walk(expanded, polarity, depth + 1)
+                    return
+                }
+                case "union":
+                case "intersection":
+                    for (const m of t.types) walk(m, polarity, depth + 1)
+                    return
+                case "array":
+                    walk(t.element, polarity, depth + 1)
+                    return
+                case "tuple":
+                    for (const e of t.elements) walk(e, polarity, depth + 1)
+                    walk(t.rest, polarity, depth + 1)
+                    return
+                case "function": {
+                    const method = t.params[0]?.name === "self"
+                    if (!method) {
+                        for (const p of t.params) walk(p.type, polarity === 1 ? -1 : 1, depth + 1)
+                        walk(t.varargs, polarity === 1 ? -1 : 1, depth + 1)
+                    }
+                    walk(t.returns, polarity, depth + 1)
+                    return
+                }
+                case "object": {
+                    if (visited.has(t)) return
+                    visited.add(t)
+                    // Another class: through its arguments, not its members,
+                    // which refer back to it
+                    if (t.class) {
+                        for (const list of t.class.typeArguments?.values() ?? []) {
+                            for (const a of list) walk(a, polarity, depth + 1)
+                        }
+                        return
+                    }
+                    for (const p of t.properties.values()) walk(p.type, polarity, depth + 1)
+                    if (t.indexer) walk(t.indexer.value, polarity, depth + 1)
+                    return
+                }
+                default:
+                    return
+            }
+        }
+        for (const p of own.properties.values()) walk(p.type, 1, 0)
+        if (own.indexer) walk(own.indexer.value, 1, 0)
+        return names.map(n => {
+            const ways = seen.get(n)!
+            return ways.size === 2 ? "invariant" : ways.has(1) ? "covariant" : ways.has(-1) ? "contravariant" : "bivariant"
+        })
     }
 
     // ============================================================
@@ -3086,7 +3260,7 @@ class TypeAnalyzer {
     }
 
     /** Instantiate a generic alias: `Box<number>` -> `{ value: number }`. */
-    private instantiateAlias(def: { params: GenericTypeParameter[]; node: TypeNode; runtimeClass?: ClassDeclaration }, args: Type[]): Type {
+    private instantiateAlias(def: { params: GenericTypeParameter[]; node: TypeNode; runtimeClass?: ClassDeclaration; class?: DeclareClassStatement }, args: Type[]): Type {
         // A recursive alias can go deeper than this only by never ending:
         // `type Inf<T> = Inf<[T]>`. TypeScript gives up at the same depth.
         if (this.instantiationDepth > MAX_INSTANTIATION_DEPTH) return anyType
@@ -3094,6 +3268,7 @@ class TypeAnalyzer {
         // `Box<number>` is the class with its parameters filled in — still the
         // same class, which is what `substitute` keeps.
         if (def.runtimeClass) return substitute(this.instanceType(def.runtimeClass), subst)
+        if (def.class) return this.instantiateDeclaredClass(def.class, subst)
         this.instantiationDepth++
         try {
             const body = this.withTypeParams(def.params, () => this.resolveType(def.node))
@@ -3304,7 +3479,7 @@ class TypeAnalyzer {
                         // set of mutually referring classes blows up.
                         const typeArguments = node.typeArguments.map(a => this.resolveType(a))
                         const def = this.aliasDefs.get(node.base)!
-                        if (!def.class) this.checkTypeArgumentCount(node, def.params.filter(p => !p.default).length, def.params.length)
+                        if (!def.class || def.params.length) this.checkTypeArgumentCount(node, def.params.filter(p => !p.default).length, def.params.length)
                         this.checkTypeArgumentConstraints(node.typeArguments, def.params, typeArguments)
                         return this.expand({
                             kind: "genericRef",

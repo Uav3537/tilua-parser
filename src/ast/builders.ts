@@ -1056,12 +1056,13 @@ export class Parser {
         return { type: "DeclareMetatableStatement", generics, target, metatable, ...spanFrom(start, this.previous()) }
     }
 
-    // `declare class Name extends Base { member: T, ... }`
+    // `declare class Name<T = D> extends Base<T> { member: T, ... }`
     private parseDeclareClassStatement(): DeclareClassStatement {
         const start = this.current()
         this.advance() // 'declare'
         this.advance() // 'class'
         const name = this.parseTypeName()
+        const generics = this.checkOperator("<") ? this.parseGenericTypeParameterList() : []
         let superclass: TypeReference | undefined
         if (this.checkIdentifierValue("extends")) {
             this.advance()
@@ -1072,7 +1073,7 @@ export class Parser {
         if (!this.checkPunctuator("{")) this.error("Expected '{' to start the class body")
         const body = this.parseTableType()
         if (body.type !== "TableTypeNode") this.error("A class body lists members ('name: T'), not a mapped type")
-        return { type: "DeclareClassStatement", name, superclass, body: body as TableTypeNode, ...spanFrom(start, this.previous()) }
+        return { type: "DeclareClassStatement", name, generics, superclass, body: body as TableTypeNode, ...spanFrom(start, this.previous()) }
     }
 
     // `import { a, b as c } from '...'` / `import Default from '...'` /

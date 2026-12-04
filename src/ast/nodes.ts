@@ -150,7 +150,10 @@ export interface DeclareStatement extends BaseNode {
 export interface DeclareClassStatement extends BaseNode {
     type: "DeclareClassStatement"
     name: Identifier
-    /** `extends Base` — another class. */
+    /** `declare class ObjectValue<T extends Instance = Instance>`: the class is
+     *  generic, and its name without arguments takes the defaults. */
+    generics: GenericTypeParameter[]
+    /** `extends Base` — another class, with its arguments if it is generic. */
     superclass?: TypeReference
     body: TableTypeNode
 }
