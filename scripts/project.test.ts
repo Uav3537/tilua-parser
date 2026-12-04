@@ -348,6 +348,62 @@ const rel = (path: string | undefined): string | undefined =>
         check("hoisting: a method of itself is known",
             messages("function f() {\n    const c = on(function() {\n        c:Disconnect()\n    })\n}\n"), [])
     }
+    // A generic `declare class`: its name without arguments takes the
+    // defaults, and each parameter varies as its members use it — `T` only read
+    // out of `ObjectValue<T>` is covariant, one a property's function takes is
+    // contravariant, one both ways invariant. A method's own parameters say
+    // nothing, and `any[]` fits either way.
+    {
+        const lib = parse([
+            "declare class Instance { Name: string }",
+            "declare class Part extends Instance { Size: number }",
+            "declare class Model extends Instance { }",
+            "type Signal<T extends unknown[]> = { Connect: (self: Signal<T>, callback: (...args: T) => void) => void, Wait: (self: Signal<T>) => T }",
+            "declare class ValueBase extends Instance { }",
+            "declare class ObjectValue<T extends Instance = Instance> extends ValueBase { Value: T | nil, Changed: Signal<[T | nil]> }",
+            "declare class BindableFunction<A extends unknown[] = any[], R = any> extends Instance { OnInvoke: (...args: A) => R, Invoke: (self: BindableFunction<A, R>, ...args: A) => R }",
+            "declare class Setter<T> extends Instance { Set: (value: T) => void }",
+            "declare class Cell<T> extends Instance { Get: () => T, Set: (value: T) => void }",
+            "declare class PartValue extends ObjectValue<Part> { }",
+            "declare plain: ObjectValue",
+            "declare part: ObjectValue<Part>",
+            "declare model: ObjectValue<Model>",
+            "declare fn: BindableFunction<[number], string>",
+            "declare setter: Setter<Instance>",
+            "declare cell: Cell<Part>",
+            "declare pv: PartValue",
+        ].join("\n"))
+        const globals = ["plain", "part", "model", "fn", "setter", "cell", "pv"]
+        const messages = (text: string) => {
+            const program = parse(text)
+            return analyzeTypes(program, analyzeScopes(program, { builtinGlobals: globals }), { libs: [lib] }).diagnostics.map(d => d.message)
+        }
+        check("generic declare class: members read with the arguments",
+            messages("const p = part.Value\nif (p) { const n: number = p.Size }\npart.Changed:Connect(v => { const s: number | nil = v?.Size })"), [])
+        check("generic declare class: a covariant parameter widens to the default",
+            messages("const v: ObjectValue = part"), [])
+        check("generic declare class: and does not narrow from it",
+            messages("const w: ObjectValue<Part> = plain\nconst m: ObjectValue<Part> = model"), [
+                "Type 'ObjectValue<Instance>' is not assignable to 'ObjectValue<Part>', 'Value' is Instance | nil, not Part | nil",
+                "Type 'ObjectValue<Model>' is not assignable to 'ObjectValue<Part>', 'Value' is Model | nil, not Part | nil",
+            ])
+        check("generic declare class: a member written with the arguments",
+            messages("part.Value = model.Value"), ["Type 'Model | nil' is not assignable to 'Part | nil'"])
+        check("generic declare class: a method takes the arguments, and `any[]` fits either way",
+            messages("const s: string = fn:Invoke(1)\nfn:Invoke(\"x\")\nconst b: BindableFunction = fn"),
+            ["Argument of type '\"x\"' is not assignable to parameter of type 'number'"])
+        check("generic declare class: a contravariant parameter narrows, and does not widen",
+            messages("const a: Setter<Part> = setter\ndeclare s2: Setter<Part>\nconst b: Setter<Instance> = s2"),
+            ["Type 'Setter<Part>' is not assignable to 'Setter<Instance>', 'Set' is (value: Part) => void, not (value: Instance) => void"])
+        check("generic declare class: an invariant parameter does neither",
+            messages("const c: Cell<Instance> = cell"),
+            ["Type 'Cell<Part>' is not assignable to 'Cell<Instance>', 'Set' is (value: Part) => void, not (value: Instance) => void"])
+        check("generic declare class: a class extending one instantiated",
+            messages("const x: ObjectValue<Part> = pv\nconst y: number | nil = pv.Value?.Size\nconst z: ObjectValue<Model> = pv"),
+            ["Type 'PartValue' is not assignable to 'ObjectValue<Model>', 'Value' is Part | nil, not Model | nil"])
+        check("generic declare class: as many arguments as it has parameters",
+            messages("const bad: ObjectValue<Part, Part> = part"), ["Type 'ObjectValue' takes 0 to 1 type argument, got 2"])
+    }
     // A library may type a service as a member of `DataModel`; the service in
     // the tree still takes that member over, so `game.ReplicatedStorage.Shared`
     // is typed. Any other child a member already names is left out.

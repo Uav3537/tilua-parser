@@ -171,6 +171,10 @@ export interface ObjectType {
     nameRef?: GenericRefType
     /** Set on a `declare class` — the type is then *nominal*. See `ClassInfo`. */
     class?: ClassInfo
+    /** A generic `declare class`, or one instantiated: the same class with
+     *  `subst` filled into its arguments. `substitute` asks it rather than
+     *  walking the members, which name the class itself (`self: Box<T>`). */
+    instantiate?: (subst: Map<string, Type>) => ObjectType
 }
 
 /** What makes an object a class instance. `properties` then holds every
@@ -193,6 +197,11 @@ export interface ClassInfo {
      *  `Box<string>`. A class with no type parameters anywhere carries
      *  nothing, and costs nothing. */
     typeArguments?: ReadonlyMap<string, readonly Type[]>
+    /** For a generic `declare class`, how each of its own parameters may vary,
+     *  read off its members once they are known (`undefined` before then).
+     *  Without it — a `class` the program writes — every parameter is taken
+     *  as covariant. */
+    variance?: () => readonly ClassVariance[] | undefined
     /** What the class is called to a reader, where that is not `name`: an
      *  instance of a sourcemap's tree (`TREE_CLASS_PREFIX`) is its Roblox class. */
     shown?: string
@@ -210,18 +219,43 @@ export function isClassType(t: Type): t is ObjectType & { class: ClassInfo } {
     return t.kind === "object" && t.class !== undefined
 }
 
+/** How a generic class's parameter may vary: `ObjectValue<Part>` is an
+ *  `ObjectValue<Instance>` because `T` is only read out of it (covariant). */
+export type ClassVariance = "covariant" | "contravariant" | "invariant" | "bivariant"
+
+/** `any`, `any[]` or `[...any]`: an argument that fits whatever it is compared
+ *  with either way, as a parameter list of `...args: any[]` does in
+ *  TypeScript — so `BindableEvent<[number]>` is still a `BindableEvent`. */
+function isAnyArgument(t: Type): boolean {
+    if (t.kind === "any") return true
+    if (t.kind === "array") return t.element.kind === "any"
+    if (t.kind === "tuple") return t.elements.length === 0 && t.rest?.kind === "any"
+    return false
+}
+
 /** Is a class instance one of `want`? It has to *be* that class or extend it,
- *  and where `want` was made with type arguments they have to fit: a
- *  `Box<string>` is not a `Box<number>`, and neither is a class extending
- *  `Box<string>`. A class the caller left uninstantiated says nothing, and is
- *  let through. */
+ *  and where `want` was made with type arguments they have to fit, each as its
+ *  parameter varies: a `Box<string>` is not a `Box<number>`, and neither is a
+ *  class extending `Box<string>`. A class the caller left uninstantiated says
+ *  nothing, and is let through. */
 function isClassAssignable(got: ClassInfo | undefined, want: ClassInfo): boolean {
     if (!got || !got.ancestors.includes(want.name)) return false
     const wanted = want.typeArguments?.get(want.name)
     if (!wanted?.length) return true
     const given = got.typeArguments?.get(want.name)
     if (!given) return true
-    return wanted.every((w, i) => given[i] !== undefined && isAssignable(given[i], w))
+    const variance = want.variance?.()
+    return wanted.every((w, i) => {
+        const g = given[i]
+        if (g === undefined) return false
+        if (isAnyArgument(g) || isAnyArgument(w)) return true
+        switch (variance?.[i] ?? "covariant") {
+            case "bivariant": return true
+            case "contravariant": return isAssignable(w, g)
+            case "invariant": return isAssignable(g, w) && isAssignable(w, g)
+            default: return isAssignable(g, w)
+        }
+    })
 }
 
 export interface FunctionParam { name?: string; type: Type; optional?: boolean }
@@ -620,6 +654,7 @@ export function substitute(t: Type, subst: Map<string, Type>): Type {
         case "tuple":
             return tupleMeta(tuple(t.elements.map(e => substitute(e, subst)), t.rest && substitute(t.rest, subst)), t)
         case "object": {
+            if (t.instantiate) return t.instantiate(subst)
             const entries: [string, ObjectProperty][] = []
             for (const [k, v] of t.properties) entries.push([k, { ...v, type: substitute(v.type, subst) }])
             const out = objectType(

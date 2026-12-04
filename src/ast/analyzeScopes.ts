@@ -720,6 +720,8 @@ class Analyzer {
                 return
 
             case "DeclareClassStatement":
+                this.visitGenerics(stmt.generics, scope)
+                if (stmt.superclass) this.visitType(stmt.superclass, scope)
                 this.visitType(stmt.body, scope)
                 return
 
