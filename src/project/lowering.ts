@@ -162,7 +162,7 @@ export interface ArgumentInfo {
 export interface PluginContext {
     /** The options this library declares (`tilua.options` in its
      *  package.json), as the project's config sets them — or their defaults. */
-    readonly options: Readonly<Record<string, boolean | number | string | undefined>>
+    readonly options: Readonly<Record<string, boolean | number | string | null | undefined>>
 }
 
 /** What a hook that lowers a site of the program can do there. */

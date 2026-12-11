@@ -156,6 +156,10 @@ export interface DeclareClassStatement extends BaseNode {
     /** `extends Base` — another class, with its arguments if it is generic. */
     superclass?: TypeReference
     body: TableTypeNode
+    /** Shown as `superclass` wherever a type is printed: a class a library's
+     *  declarations make (`DeclarationsAnswer.shownAsBase`), whose own name
+     *  means nothing to a reader. Never written in source. */
+    shownAsBase?: boolean
 }
 
 /** `declare metatable string: { __index: StringLibrary }` — the metatable

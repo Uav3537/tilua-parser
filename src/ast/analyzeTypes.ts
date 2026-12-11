@@ -18,7 +18,7 @@ import {
     widen, isAssignable, overlaps, narrowTo, narrowExclude, narrowTruthy, narrowFalsy,
     isClassType,
     isPossiblyFalsy, isPossiblyTruthy, THIS_TYPE, withThis, tupleMeta, tupleLength, minLengthOf, tupleParams, type ArrayType, type TupleType,
-    formatType, typeKey, TREE_CLASS_PREFIX, mergeObjectMembers, withAliasName, equalTypes, withoutReceiver,
+    formatType, typeKey, mergeObjectMembers, withAliasName, equalTypes, withoutReceiver,
     pack, isPack, returnedList, type PackType,
 } from "./typeModel"
 
@@ -846,6 +846,47 @@ function writesFresh(e: Expression): boolean {
     return writesLiteral(inner) || inner.type === "TableExpression" || inner.type === "ArrayExpression"
 }
 
+/** The expression a table literal `at` writes its member `name` with:
+ *  `undefined` when `at` is not a table literal, or a spread after the
+ *  field may write over it (nothing is known); `null` when no field writes
+ *  it, so a spread brought it — a value read from somewhere. */
+function writtenMember(at: Expression | undefined, name: string): Expression | null | undefined {
+    const table = at && unwrapParens(at)
+    if (table?.type !== "TableExpression") return undefined
+    let found: Expression | undefined
+    let written = false
+    let spreadAfter = false
+    for (const field of table.fields) {
+        if (field.type === "TableFieldSpread") {
+            spreadAfter ||= written
+            continue
+        }
+        const key = field.type === "TableFieldNamed" || field.type === "TableFieldAccessor"
+            ? (field.key.type === "Identifier" ? field.key.name : field.key.value)
+            : field.type === "TableFieldShorthand" ? field.name.name
+            : field.key.type === "StringLiteral" ? field.key.value
+            : undefined
+        if (key !== name) continue
+        written = true
+        spreadAfter = false
+        found = field.type === "TableFieldNamed" || field.type === "TableFieldComputed" ? field.value
+            : field.type === "TableFieldShorthand" ? field.name
+            : undefined
+    }
+    if (!written) return null
+    return spreadAfter ? undefined : found
+}
+
+/** The expression an array literal `at` writes its `index`-th (from 0)
+ *  element with, or `undefined` when that is not known. */
+function writtenElement(at: Expression | undefined, index: number): Expression | undefined {
+    const list = at && unwrapParens(at)
+    if (list?.type !== "ArrayExpression") return undefined
+    const written = list.elements.slice(0, index + 1)
+    if (written.length <= index || written.some(e => e.type === "SpreadElement")) return undefined
+    return written[index] as Expression
+}
+
 /** Every `infer U` name written inside a conditional's `extends` clause.
  *  They behave like type parameters scoped to that conditional. */
 function collectInferNames(node: TypeNode): string[] {
@@ -889,15 +930,29 @@ function keepsLiterals(paramType: Type): boolean {
     // `<const T>` says so outright.
     if (paramType.isConst) return true
     if (!paramType.constraint) return false
-    // `K extends keyof T` takes a key: the key written, as TypeScript reads it.
-    if (paramType.constraint.kind === "keyof") return true
     // `L extends readonly T[]` takes a list: the list as its type says it,
     // a tuple's places and all.
     if (paramType.constraint.kind === "array" || paramType.constraint.kind === "tuple") return true
-    const members = paramType.constraint.kind === "union"
-        ? paramType.constraint.types
-        : [paramType.constraint]
-    return members.some(m => m.kind === "literal" || m.kind === "primitive" && (m.name === "string" || m.name === "number"))
+    return admitsLiteralKey(paramType.constraint)
+}
+
+/** Does a constraint take literals: a key (`keyof T`), a literal, `string`
+ *  or `number`, a template literal — or a union or intersection with one of
+ *  them in it (`keyof T & string`), as TypeScript reads it. */
+function admitsLiteralKey(t: Type): boolean {
+    switch (t.kind) {
+        case "keyof":
+        case "literal":
+        case "templateLiteral":
+            return true
+        case "primitive":
+            return t.name === "string" || t.name === "number"
+        case "union":
+        case "intersection":
+            return t.types.some(admitsLiteralKey)
+        default:
+            return false
+    }
 }
 
 /** The links the class table carries: an instance reaches its class through
@@ -1973,7 +2028,7 @@ class TypeAnalyzer {
                 ancestors,
                 ...(typeArguments.size ? { typeArguments } : {}),
                 ...(ownArguments.length ? { variance: varianceOf } : {}),
-                ...(name.startsWith(TREE_CLASS_PREFIX) && superclass ? { shown: superclass.name.name } : {}),
+                ...(stmt.shownAsBase && superclass ? { shown: superclass.name.name } : {}),
             }
             // A generic base not yet resolved leaves its arguments out: asked again
             if (!genericBase || baseOf) info = made
@@ -3967,6 +4022,19 @@ class TypeAnalyzer {
     /** A type function the analyzer supplies, since tilua cannot write it. */
     private applyIntrinsic(name: string, arg: Type): Type | undefined {
         return this.applyStringIntrinsic(name, arg) ?? this.applyObjectIntrinsic(name, arg)
+            ?? (name === "ClassName" ? this.classNameOf(arg) : undefined)
+    }
+
+    /** `ClassName<T>`: the name a `declare class` was declared with, as a
+     *  string literal — a key a library can look the class up by, in a table
+     *  of its own (`TreeChildren[ClassName<T>]`). A union is each member's;
+     *  what is not a declared class has none (`never`). */
+    private classNameOf(arg: Type): Type | undefined {
+        const t = this.expand(this.reduceType(arg))
+        if (containsTypeParam(t)) return undefined
+        if (t.kind === "any") return stringType
+        if (t.kind === "union") return union(t.types.map(m => this.classNameOf(m) ?? neverType))
+        return isClassType(t) && !t.class.runtime ? literal(t.class.name) : neverType
     }
 
     /** `ObjectKeys<T>`, `ObjectValues<T>`, `ObjectEntries<T>`: an object's
@@ -8083,7 +8151,7 @@ class TypeAnalyzer {
                 const narrow = fresh ? this.inferAsConst(expr.expression, env) : this.infer(expr.expression, env)
                 // A bare literal is left for the declaration to widen or not
                 // (`const n = 5 satisfies number` is `5`, a `let` is `number`).
-                const actual = fresh ? this.keepContextualLiterals(narrow, declared) : narrow
+                const actual = fresh ? this.keepContextualLiterals(narrow, declared, expr.expression) : narrow
                 this.typeOf.set(expr.expression, actual)
                 if (!this.emitDiagnostics) return actual
                 if (!isAssignable(narrow, declared) && !isAssignable(actual, declared)) {
@@ -9456,10 +9524,14 @@ class TypeAnalyzer {
             case "object": {
                 if (value.class) return value
                 const generic = ctx !== undefined && containsTypeParam(ctx)
-                const entries: [string, ObjectProperty][] = [...value.properties].map(([name, property]) => [
-                    name,
-                    { ...property, readonly: false, type: this.keepContextualLiterals(property.type, generic ? ctx : ctx && this.contextProperty(ctx, name)) },
-                ])
+                const entries: [string, ObjectProperty][] = [...value.properties].map(([name, property]) => {
+                    // A member read from somewhere — `{ X: X }`, a spread —
+                    // keeps its type, however deep in the literal it is.
+                    const written = writtenMember(at, name)
+                    const type = written === null ? property.type
+                        : this.keepContextualLiterals(property.type, generic ? ctx : ctx && this.contextProperty(ctx, name), written)
+                    return [name, { ...property, readonly: false, type }]
+                })
                 const indexer = value.indexer && {
                     key: widen(value.indexer.key),
                     value: this.keepContextualLiterals(value.indexer.value, ctx && this.contextIndexValue(ctx)),
@@ -9469,19 +9541,20 @@ class TypeAnalyzer {
             case "tuple": {
                 const tupleContext = ctx && this.membersOf(ctx).find(m => m.kind === "tuple")
                 if (tupleContext?.kind === "tuple") {
-                    return tuple(value.elements.map((e, i) => this.keepContextualLiterals(e, tupleContext.elements[i])), value.rest)
+                    return tuple(value.elements.map((e, i) =>
+                        this.keepContextualLiterals(e, tupleContext.elements[i], writtenElement(at, i))), value.rest)
                 }
                 const arrayContext = ctx && this.membersOf(ctx).find(m => m.kind === "array")
                 const element = arrayContext?.kind === "array" ? arrayContext.element : undefined
                 if (!value.elements.length) return arrayContext ?? arrayOf(unknownType)
-                return arrayOf(union(value.elements.map(e => this.keepContextualLiterals(e, element))))
+                return arrayOf(union(value.elements.map((e, i) => this.keepContextualLiterals(e, element, writtenElement(at, i)))))
             }
             case "array": {
                 const arrayContext = ctx && this.membersOf(ctx).find(m => m.kind === "array")
                 return arrayOf(this.keepContextualLiterals(value.element, arrayContext?.kind === "array" ? arrayContext.element : undefined))
             }
             case "union":
-                return union(value.types.map(t => this.keepContextualLiterals(t, context)))
+                return union(value.types.map(t => this.keepContextualLiterals(t, context, at)))
             default:
                 return value
         }
@@ -11550,7 +11623,7 @@ function containsTypeQuery(node: unknown): boolean {
  *  argument is a known string. */
 const STRING_INTRINSICS = new Set(["Uppercase", "Lowercase", "Capitalize", "Uncapitalize"])
 const OBJECT_INTRINSICS = new Set(["ObjectKeys", "ObjectValues", "ObjectEntries"])
-const INTRINSICS = new Set([...STRING_INTRINSICS, ...OBJECT_INTRINSICS])
+const INTRINSICS = new Set([...STRING_INTRINSICS, ...OBJECT_INTRINSICS, "ClassName"])
 
 /** A type for a message. A long union of literals — every service name — is
  *  cut short the way TypeScript does, so the message stays readable. */
