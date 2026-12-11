@@ -1,6 +1,6 @@
 /**
  * Projects: `tilua.config.json`, the type libraries it names, import paths,
- * and a sourcemap's instance tree. Node-only (it reads files), and separate
+ * and the declarations those libraries make for the project. Node-only (it reads files), and separate
  * from the parsing and analysis, which never touch the file system.
  */
 export { nodeHost, type ProjectHost } from "./host"
@@ -9,11 +9,13 @@ export {
     type TiluaConfig, type OutputMode, type ConfigProblem, type ConfigLookup,
 } from "./config"
 export {
-    resolveTypeLibraries, type TypeLibraries, type LoweringModule, type LibraryOption, type LibraryOptionType,
+    resolveTypeLibraries, type TypeLibraries, type LoweringModule, type DeclarationsModule, type LibraryOption, type LibraryOptionType,
 } from "./libraries"
 export type {
     LoweringPlugin, LuaSyntax, MethodCall, MethodLowering, GlobalCall, GlobalValue, CallLowering, CallSite, ArgumentInfo,
     PluginContext, EntryExports, EntryExportsLowering, FilesLayout, FilesAnswer, FilesOutput, FilesProblem,
 } from "./lowering"
 export { moduleCandidates, resolveModulePath, importExpressions } from "./modules"
-export { sourceMapTypes, rojoSourceMap, sourceMapOf, type SourceMapNode, type SourceMapOptions, type SourceMapTypes } from "./sourcemap"
+export {
+    libraryDeclarations, type DeclarationsPlugin, type DeclarationsContext, type DeclarationsAnswer, type LibraryDeclarations,
+} from "./declarations"

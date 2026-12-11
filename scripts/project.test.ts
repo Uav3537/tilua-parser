@@ -1,12 +1,13 @@
 /**
- * Project tests: configs, type libraries, import paths and sourcemaps.
+ * Project tests: configs, type libraries, import paths and the declarations
+ * a library makes for a project.
  *
  * Each case runs against an in-memory file system, so it states exactly the
  * files it needs. No real type library is involved.
  */
 import { join, resolve, sep } from "node:path"
 import {
-    findConfig, loadConfig, resolveTypeLibraries, resolveModulePath, importExpressions, sourceMapTypes,
+    findConfig, loadConfig, resolveTypeLibraries, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives,
     type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
@@ -80,15 +81,13 @@ const rel = (path: string | undefined): string | undefined =>
 // --- reading a config ----------------------------------------------------
 {
     const h = host({
-        "ok/tilua.config.jsonc": `{\n  // types to load\n  "types": ["luau",],\n  /* the tree */ "sourceMap": "sourcemap.json",\n}\n`,
+        "ok/tilua.config.jsonc": `{\n  // types to load\n  "types": ["luau",],\n  /* paths */ "paths": {},\n}\n`,
         "typo/tilua.config.json": `{\n  "types": ["luau"],\n  "typo": true\n}\n`,
         "broken/tilua.config.json": `{\n  "types": [\n}\n`,
-        "none/tilua.config.json": `{ "types": [], "paths": {}, "sourceMap": null }`,
-        "wrong/tilua.config.json": `{ "types": "luau" }`,
+                "wrong/tilua.config.json": `{ "types": "luau" }`,
     })
     const ok = loadConfig(join(ROOT, "ok/tilua.config.jsonc"), h)
     check("config: comments and trailing commas are allowed", ok.problems, [])
-    check("config: sourceMap resolves from the config's folder", rel(ok.config?.sourceMap ?? undefined), "ok/sourcemap.json")
 
     // A key that is not the config's own may be a library's: it is kept, and
     // `resolveTypeLibraries`, which knows the libraries, reports it if not.
@@ -103,7 +102,6 @@ const rel = (path: string | undefined): string | undefined =>
     const broken = loadConfig(join(ROOT, "broken/tilua.config.json"), h)
     check("config: invalid JSON is reported with a position",
         [broken.config, broken.problems.length, typeof broken.problems[0]?.line], [undefined, 1, "number"])
-    check("config: a null sourceMap means none", loadConfig(join(ROOT, "none/tilua.config.json"), h).config?.sourceMap, null)
     check("config: an option of the wrong type is reported",
         loadConfig(join(ROOT, "wrong/tilua.config.json"), h).problems.map(p => p.message.split(",")[0]),
         ["'types' must be an array of strings"])
@@ -202,7 +200,7 @@ const rel = (path: string | undefined): string | undefined =>
     ], [[
         "'typed' must be true or false (an option of '@tilua-types/opts')",
         "'mode' must be one of: \"fast\", \"safe\" (an option of '@tilua-types/opts')",
-        "Unknown option 'other'. Options are: types, paths, baseUrl, sourceMap, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typed, mode, level",
+        "Unknown option 'other'. Options are: types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typed, mode, level",
     ], [{ typed: true, mode: "fast", level: undefined }]])
 
     // A package lowers once, after what it depends on, in whatever order the
@@ -294,30 +292,10 @@ const rel = (path: string | undefined): string | undefined =>
     check("paths: neither relative nor aliased resolves to nothing", resolved("somewhere"), undefined)
 }
 
-// --- sourcemap ------------------------------------------------------------
-// Only the conversion itself. What the resulting types mean depends on the
-// class definitions a project loads, which the parser does not ship.
+// --- libraries' declarations ---------------------------------------------
+// The parts of the type system the Roblox tree is made of are the parser's;
+// the tree itself is `@tilua-types/roblox`'s (its declarations module).
 {
-    const classes = new Set(["Instance", "DataModel", "ReplicatedStorage", "Folder", "ModuleScript", "Workspace", "Part"])
-    const tree = {
-        name: "Game", className: "DataModel", children: [
-            { name: "ReplicatedStorage", className: "ReplicatedStorage", children: [
-                { name: "Shared", className: "Folder", children: [
-                    { name: "Util", className: "ModuleScript", filePaths: ["src/shared/Util.luau"] },
-                    { name: "Remotes", className: "Folder" },
-                ] },
-            ] },
-            { name: "Workspace", className: "Workspace", children: [
-                { name: "Spawn", className: "Part" },
-            ] },
-        ],
-    }
-    const { types, problem } = sourceMapTypes(JSON.stringify(tree), join(ROOT, "sourcemap.json"), { classes })
-    check("sourcemap: turns into types", problem, undefined)
-    check("sourcemap: a mapped file gets its own `script`",
-        types!.scriptFor(join(ROOT, "src/shared/Util.tilua")) !== undefined, true)
-    check("sourcemap: an unmapped file has no `script` of its own",
-        types!.scriptFor(join(ROOT, "src/other.tilua")), undefined)
     // Each file's `script` is a library of its own, and names no type: files
     // that differ only in it still share the classes they all read.
     {
@@ -404,85 +382,80 @@ const rel = (path: string | undefined): string | undefined =>
         check("generic declare class: as many arguments as it has parameters",
             messages("const bad: ObjectValue<Part, Part> = part"), ["Type 'ObjectValue' takes 0 to 1 type argument, got 2"])
     }
-    // A library may type a service as a member of `DataModel`; the service in
-    // the tree still takes that member over, so `game.ReplicatedStorage.Shared`
-    // is typed. Any other child a member already names is left out.
-    const roblox = parse([
-        "declare class Instance { Name: string }",
-        "declare class Folder extends Instance { }",
-        "declare class ModuleScript extends Instance { }",
-        "declare class Part extends Instance { }",
-        "declare class ReplicatedStorage extends Instance { }",
-        "declare class Workspace extends Instance { }",
-        "declare class DataModel extends Instance { ReplicatedStorage: ReplicatedStorage, Workspace: Workspace }",
-    ].join("\n"))
-    const withServices = sourceMapTypes(JSON.stringify(tree), join(ROOT, "sourcemap.json"), {
-        classes,
-        membersOf: className => new Set(className === "DataModel" ? ["Name", "ReplicatedStorage", "Workspace"] : ["Name"]),
-    }).types!
-    const reads = parse("const remotes: Folder = game.ReplicatedStorage.Shared.Remotes")
-    check("sourcemap: a service child takes over the member of the same name",
-        analyzeTypes(reads, analyzeScopes(reads), { libs: [roblox, withServices.program] }).diagnostics.map(d => d.message), [])
-    // A node of the tree reads as its Roblox class, and stays its own type.
-    const shown = parse([
-        "const remotes = game.ReplicatedStorage.Shared.Remotes",
-        "const util = game.ReplicatedStorage.Shared.Util",
-        "const spawn = game.Workspace.Spawn",
-        "const part: typeof spawn = remotes",
-        "const folders = [remotes, remotes]",
-        "const shared = game.ReplicatedStorage.Shared",
-        "const mixed = [remotes, shared]",
-    ].join("\n"))
-    const shownScopes = analyzeScopes(shown)
-    const shownTypes = analyzeTypes(shown, shownScopes, { libs: [roblox, withServices.program] })
-    const shownType = (name: string) => [...shownTypes.bindingType].find(([id]) => shownScopes.bindings.get(id)!.name === name)![1]
-    const shownBinding = (name: string): string => formatType(shownType(name))
-    check("sourcemap: a node reads as its Roblox class", [shownBinding("remotes"), shownBinding("util"), shownBinding("folders"), shownBinding("mixed")],
-        ["Folder", "ModuleScript", "Folder[]", "Folder[]"])
-    check("sourcemap: the name a node has inside it stays out of what is said about it",
-        shownTypes.diagnostics.map(d => d.message), ["Type 'Folder' is not assignable to 'Part', 'Parent' is Folder, not Workspace"])
-    check("sourcemap: two nodes of one class are still two types",
-        typeKey(shownType("remotes")) === typeKey(shownType("shared")), false)
-    // `game:GetService` names the same service the tree does; a service the
-    // tree leaves out is still what the library says.
-    const provider = parse([
-        "declare class ServiceProvider extends Instance { GetService: <K extends keyof Services>(self: ServiceProvider, className: K) => Services[K] }",
-        "declare class Players extends Instance { }",
-        "type Services = { ReplicatedStorage: ReplicatedStorage, Workspace: Workspace, Players: Players }",
-    ].join("\n"))
-    const services = sourceMapTypes(JSON.stringify(tree), join(ROOT, "sourcemap.json"), {
-        classes: new Set([...classes, "Services"]),
-        membersOf: className => new Set(className === "DataModel" ? ["Name", "ReplicatedStorage", "Workspace"] : ["Name"]),
-    }).types!
-    const viaService = parse([
-        "const remotes: Folder = game:GetService(\"ReplicatedStorage\").Shared.Remotes",
-        "const players: Players = game:GetService(\"Players\")",
-    ].join("\n"))
-    check("sourcemap: `GetService` returns the service as the tree has it",
-        analyzeTypes(viaService, analyzeScopes(viaService), { libs: [roblox, provider, services.program] }).diagnostics.map(d => d.message), [])
-    // Its `Parent` reads as the folder it is in, and still takes `nil` or any
-    // other instance, as the class it extends says.
-    const withParent = parse([
-        "declare class Instance { Name: string, Parent: Instance | nil }",
-        "declare class Folder extends Instance { }",
-        "declare class ModuleScript extends Instance { }",
-        "declare class Part extends Instance { }",
-        "declare class ReplicatedStorage extends Instance { }",
-        "declare class Workspace extends Instance { }",
-        "declare class DataModel extends Instance { ReplicatedStorage: ReplicatedStorage, Workspace: Workspace }",
-    ].join("\n"))
-    const moves = parse([
-        "const remotes = game.ReplicatedStorage.Shared.Remotes",
-        "const shared: Folder = remotes.Parent",
-        "remotes.Parent = nil",
-        "remotes.Parent = game.Workspace",
-        "remotes.Name = 5",
-    ].join("\n"))
-    check("sourcemap: `Parent` reads as the parent, and takes any instance or `nil`",
-        analyzeTypes(moves, analyzeScopes(moves), { libs: [withParent, withServices.program] }).diagnostics.map(d => d.message),
-        ["Type '5' is not assignable to 'string'"])
-    check("sourcemap: invalid JSON is reported",
-        sourceMapTypes("{ nope", join(ROOT, "sourcemap.json"), { classes }).problem?.startsWith("Invalid sourcemap"), true)
+}
+
+// A library's declarations module, asked through the project's host: what it
+// declares every file sees, a class it names is shown as its base, a file of
+// its own gets `fileSource`, and `ClassName<T>` looks a class up by name.
+{
+    const { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } = await import("node:fs")
+    const { tmpdir } = await import("node:os")
+    const root = mkdtempSync(join(tmpdir(), "tilua-declarations-"))
+    try {
+        const lib = join(root, "node_modules", "@tilua-types", "tree")
+        mkdirSync(lib, { recursive: true })
+        writeFileSync(join(lib, "package.json"), JSON.stringify({
+            name: "@tilua-types/tree",
+            tilua: {
+                types: "index.d.tilua", declarations: "declarations.mjs",
+                options: { tree: { type: "string", nullable: true } },
+            },
+        }))
+        writeFileSync(join(lib, "index.d.tilua"), "declare class Instance { Name: string }\ndeclare class Folder extends Instance { }\n")
+        writeFileSync(join(lib, "declarations.mjs"), [
+            "export default {",
+            "    project({ options, classes, membersOf, declares }) {",
+            "        if (options.tree === null) return undefined",
+            "        if (options.tree === \"bad\") return { problems: [{ message: \"no such tree\", option: \"tree\" }] }",
+            "        const source = [",
+            "            `declare class Node_A extends Folder { Kind: \"${[...membersOf(\"Folder\")].join(\",\")}\" }`,",
+            "            \"type NodeChildren = { Node_A: { B: Folder } }\",",
+            "            \"declare root: Node_A\",",
+            "            `declare knows: ${classes.has(\"Folder\") && !declares(\"root\")}`,",
+            "        ].join(\"\\n\")",
+            "        return { source, shownAsBase: [\"Node_A\"], fileSource: file => file.source.endsWith(\"main.tilua\") ? \"declare script: Node_A\" : undefined }",
+            "    },",
+            "}",
+        ].join("\n"))
+        const configWith = (extra: string) => {
+            writeFileSync(join(root, "tilua.config.json"), `{ "types": ["tree"]${extra} }`)
+            return loadConfig(join(root, "tilua.config.json"), nodeHost).config!
+        }
+        const config = configWith("")
+        const libraries = resolveTypeLibraries(config, nodeHost)
+        const libs = libraries.files.map(file => parse(readFileSync(file, "utf8")))
+        const made = libraryDeclarations(config, libraries, libs, nodeHost)
+        const main = join(root, "main.tilua")
+        const program = parse([
+            "const a = root",
+            "const kind = root.Kind",
+            "const k = knows",
+            "const s = script",
+            "const name = nil as any as ClassName<typeof root>",
+            "const children = nil as any as NodeChildren[ClassName<typeof root>]",
+            "const none = nil as any as ClassName<string>",
+        ].join("\n"))
+        const scopes = analyzeScopes(program, { builtinGlobals: ["root", "knows", "script"] })
+        const types = analyzeTypes(program, scopes, { libs: [...libs, ...made.programs, ...made.fileDeclarations(main)] })
+        const bound = (name: string): string =>
+            formatType([...types.bindingType].find(([id]) => scopes.bindings.get(id)!.name === name)![1])
+        check("declarations: a library's module declares for the project, and a file of its own",
+            [made.problems, bound("a"), bound("kind"), bound("k"), bound("s"), types.diagnostics.map(d => d.message)],
+            [[], "Folder", `"Name"`, "true", "Folder", []])
+        check("declarations: `ClassName<T>` is a declared class's name, to look it up by",
+            [bound("name"), bound("children"), bound("none")], [`"Node_A"`, "{ B: Folder }", "never"])
+        check("declarations: another file does not get the file's own",
+            made.fileDeclarations(join(root, "other.tilua")).length, 0)
+        const off = configWith(`, "tree": null`)
+        check("declarations: a nullable option takes null, and the module may answer nothing",
+            libraryDeclarations(off, resolveTypeLibraries(off, nodeHost), libs, nodeHost).programs.length, 0)
+        const bad = configWith(`, "tree": "bad"`)
+        check("declarations: a problem is said at the option it is about",
+            libraryDeclarations(bad, resolveTypeLibraries(bad, nodeHost), libs, nodeHost).problems.map(p => [p.message, p.line]),
+            [["no such tree", 1]])
+    } finally {
+        rmSync(root, { recursive: true, force: true })
+    }
 }
 
 // --- the language -----------------------------------------------------------
@@ -1200,6 +1173,36 @@ const rel = (path: string | undefined): string | undefined =>
                 "Object literal may only specify known properties, and 'b' does not exist in type '{ a: number }'",
             ],
         ])
+
+    // What a literal under `satisfies` reads from somewhere keeps its type, at
+    // any depth: only what is written there takes the contract's shape.
+    const readSatisfied = analyze([
+        "type Info = { Name: string, Shown: readonly number[] }",
+        "const X = { Name: \"x\", Shown: [1, 2] } as const satisfies Info",
+        "const Infos = { X: X } satisfies { [string]: Info }",
+        "const Deep = { g: { X } } satisfies { g: { [string]: Info } }",
+        "const Spread = { ...X } satisfies Info",
+        "const Written = { X: { Name: \"x\", Shown: [1] } } satisfies { [string]: Info }",
+        "const a = Infos.X.Shown",
+        "const b = Deep.g.X.Shown",
+        "const c = Spread.Shown",
+        "const d = Written.X.Shown",
+    ].join("\n"))
+    check("satisfies: a value read into the literal keeps its tuples",
+        [readSatisfied.bindings.a, readSatisfied.bindings.b, readSatisfied.bindings.c, readSatisfied.bindings.d, readSatisfied.errors],
+        ["readonly [1, 2]", "readonly [1, 2]", "readonly [1, 2]", "number[]", []])
+
+    // A key parameter constrained to `keyof T & string` keeps the key
+    // written, and `A & string` reads `A` from the argument.
+    const stringKeys = analyze([
+        "type O = { a: { b: { c: number } } }",
+        "function at<A extends keyof O & string, B extends keyof O[A] & string, C extends keyof O[A][B] & string>(a: A, b: B, c: C): O[A][B][C] { return nil as any }",
+        "function one<A extends keyof O>(a: A & string): O[A] { return nil as any }",
+        "const deep = at(\"a\", \"b\", \"c\")",
+        "const top = one(\"a\")",
+    ].join("\n"))
+    check("generics: `keyof T & string` keys and `A & string` parameters",
+        [stringKeys.bindings.deep, stringKeys.bindings.top, stringKeys.errors], ["number", "{ b: { c: number } }", []])
 
     // A list written under `as const` stays writable where the contract wants
     // that, as in TypeScript; one that is read-only already does not fit.

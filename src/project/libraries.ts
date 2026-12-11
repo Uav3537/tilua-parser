@@ -37,7 +37,11 @@
  * checked here, where the libraries are known: a key no loaded library
  * declares is an unknown option, and a value of the wrong type is reported
  * and the default kept. What they mean is the library's lowering's to say;
- * it is handed its own (`LoweringModule.options`).
+ * it is handed its own (`LoweringModule.options`, `DeclarationsModule.options`).
+ * An option declared `"nullable": true` also takes `null`.
+ *
+ * A library may also name `"declarations": "declarations.mjs"`: a module that
+ * makes declarations from the project itself (see `declarations.ts`).
  */
 import { dirname, join, resolve } from "node:path"
 import type { ConfigProblem, TiluaConfig } from "./config"
@@ -49,6 +53,9 @@ export interface TypeLibraries {
     readonly files: readonly string[]
     /** Lowering modules the libraries ship, in the same order. */
     readonly lowerings: readonly LoweringModule[]
+    /** Declarations modules the libraries ship (`DeclarationsPlugin`), in
+     *  the same order. */
+    readonly declarations: readonly DeclarationsModule[]
     /** The options the libraries declare, in the order they were loaded. */
     readonly options: readonly LibraryOption[]
     readonly problems: readonly ConfigProblem[]
@@ -63,6 +70,8 @@ export interface LibraryOption {
     readonly type: LibraryOptionType
     /** What it is when the config does not set it. */
     readonly default?: boolean | number | string
+    /** The config may also set it to `null`: none. */
+    readonly nullable?: boolean
     /** The only values it may take, where it is one of a few. */
     readonly values?: readonly (number | string)[]
     readonly description?: string
@@ -70,7 +79,19 @@ export interface LibraryOption {
     readonly from: string
     /** What it is for this config: the config's value if that fits, else
      *  the default. */
-    readonly value: boolean | number | string | undefined
+    readonly value: boolean | number | string | null | undefined
+}
+
+/** A library's declarations module: JavaScript the parser loads and asks
+ *  for declarations that depend on the project (see `DeclarationsPlugin`).
+ *  `tilua.declarations` in the package.json names it. */
+export interface DeclarationsModule {
+    /** The JavaScript module to load. */
+    readonly file: string
+    /** The package it came from, for reporting. */
+    readonly from: string
+    /** The package's own options, as this config has them. */
+    readonly options: Readonly<Record<string, boolean | number | string | null | undefined>>
 }
 
 /** A library's own lowering: JavaScript the compiler loads and asks what a
@@ -94,12 +115,13 @@ export interface LoweringModule {
     readonly library: number
     /** The package's own options, as this config has them — the default for
      *  one it does not set. */
-    readonly options: Readonly<Record<string, boolean | number | string | undefined>>
+    readonly options: Readonly<Record<string, boolean | number | string | null | undefined>>
 }
 
 export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = nodeHost): TypeLibraries {
     const files: string[] = []
     const lowerings: (Omit<LoweringModule, "options"> & { directory: string })[] = []
+    const declarationModules: (Omit<DeclarationsModule, "options"> & { directory: string })[] = []
     const problems: ConfigProblem[] = []
     const loaded = new Set<string>()
     /** The packages seen, by folder: each is loaded once, however many list it. */
@@ -144,6 +166,8 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
         const lowering = loweringModule(directory, host, problems, config)
         const library = files.findIndex(file => pathKey(file) === pathKey(entryFile))
         if (lowering) lowerings.push({ ...lowering, library, directory: key })
+        const declarations = packageModule(directory, "declarations", host, problems, config)
+        if (declarations) declarationModules.push({ ...declarations, directory: key })
     }
 
     /** The standard library's old package, which is built in unless `noLib`. */
@@ -203,7 +227,7 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
     }
 
     // What the config sets, checked against what the libraries declare.
-    const values = new Map<string, boolean | number | string | undefined>()
+    const values = new Map<string, boolean | number | string | null | undefined>()
     for (const option of declared.values()) values.set(option.name, option.default)
     for (const [key, value] of Object.entries(config.libraryOptions)) {
         const at = keyPosition(config.source, key)
@@ -213,17 +237,17 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
             problems.push({ file: config.path, message: `Unknown option '${key}'. Options are: ${known.join(", ")}`, ...at })
             continue
         }
-        const fits = typeof value === option.type && (!option.values || option.values.includes(value as number | string))
-        if (fits) values.set(key, value as boolean | number | string)
+        const fits = (value === null && option.nullable === true) ||
+            (typeof value === option.type && (!option.values || option.values.includes(value as number | string)))
+        if (fits) values.set(key, value as boolean | number | string | null)
         else problems.push({ file: config.path, message: `'${key}' must be ${describeOption(option)} (an option of '${option.from}')`, ...at })
     }
     const options: LibraryOption[] = [...declared.values()].map(o => ({ ...o, value: values.get(o.name) }))
-    const withOptions: LoweringModule[] = lowerings.map(({ directory, ...lowering }) => ({
-        ...lowering,
-        options: Object.fromEntries((ownOptions.get(directory) ?? []).map(name => [name, values.get(name)])),
-    }))
+    const ownValues = (directory: string) => Object.fromEntries((ownOptions.get(directory) ?? []).map(name => [name, values.get(name)]))
+    const withOptions: LoweringModule[] = lowerings.map(({ directory, ...lowering }) => ({ ...lowering, options: ownValues(directory) }))
+    const declarations: DeclarationsModule[] = declarationModules.map(({ directory, ...module }) => ({ ...module, options: ownValues(directory) }))
 
-    return { files, lowerings: withOptions, options, problems }
+    return { files, lowerings: withOptions, declarations, options, problems }
 }
 
 /** The options the package in `directory` declares, as far as they are
@@ -269,6 +293,7 @@ function packageOptions(
             name, type, from,
             ...(fallback !== undefined && { default: fallback }),
             ...(values && { values }),
+            ...(spec.nullable === true && { nullable: true }),
             ...(typeof spec.description === "string" && { description: spec.description }),
         })
     }
@@ -277,8 +302,9 @@ function packageOptions(
 
 /** What an option's value has to be, in words. */
 function describeOption(option: Omit<LibraryOption, "value">): string {
-    if (option.values) return `one of: ${option.values.map(v => JSON.stringify(v)).join(", ")}`
-    return option.type === "boolean" ? "true or false" : `a ${option.type}`
+    const or = option.nullable ? ", or null" : ""
+    if (option.values) return `one of: ${option.values.map(v => JSON.stringify(v)).join(", ")}${or}`
+    return (option.type === "boolean" ? "true or false" : `a ${option.type}`) + or
 }
 
 /** The `tilua.lowering` of a package, if it has one. */
@@ -288,13 +314,24 @@ function loweringModule(
     problems: ConfigProblem[],
     config: TiluaConfig,
 ): Omit<LoweringModule, "library" | "options"> | undefined {
+    return packageModule(directory, "lowering", host, problems, config)
+}
+
+/** The module a package's `tilua.<key>` names, if it names one. */
+function packageModule(
+    directory: string,
+    key: "lowering" | "declarations",
+    host: ProjectHost,
+    problems: ConfigProblem[],
+    config: TiluaConfig,
+): { file: string; from: string } | undefined {
     const manifest = readJson(join(directory, "package.json"), host)
-    const declared = (manifest?.tilua as { lowering?: unknown } | undefined)?.lowering
+    const declared = (manifest?.tilua as Record<string, unknown> | undefined)?.[key]
     if (typeof declared !== "string") return undefined
     const from = typeof manifest?.name === "string" ? manifest.name : directory
     const file = resolve(directory, declared)
     if (host.readFile(file) === undefined) {
-        problems.push({ file: config.path, message: `'${from}' names a lowering module '${declared}', which is not there` })
+        problems.push({ file: config.path, message: `'${from}' names a ${key} module '${declared}', which is not there` })
         return undefined
     }
     return { file, from }

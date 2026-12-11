@@ -92,7 +92,7 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
 {
   "types": ["roblox"],                          // on top of Lua's standard library
   "paths": { "@shared/*": ["src/shared/*"] },   // import aliases, as in tsconfig
-  "sourceMap": "sourcemap.json"                 // a Rojo sourcemap, or null
+  "sourceMap": "sourcemap.json"                 // @tilua-types/roblox's option: the instance tree
 }
 ```
 
@@ -128,17 +128,6 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
 - **`paths`** — tsconfig rules: an exact pattern wins, then the `*` pattern
   with the longest prefix; targets resolve from `baseUrl` (default: the
   config's folder).
-- **`sourceMap`** — the instance tree becomes types: `game` and `workspace`
-  follow it, and a file the tree maps gets its own `script`, so
-  `script.Parent.Remotes` is typed. An instance's children are also what its
-  `FindFirstChild` and `WaitForChild` take by name — the editor offers them,
-  and `WaitForChild("Baseplate")` is that part. It is a sourcemap
-  `rojo sourcemap` wrote, or a Rojo project (`*.project.json`), read as the
-  tree it builds: its nodes, and the files under each `$path` as Rojo makes
-  them into instances. Left unset, the `default.project.json` beside the
-  config is read, if there is one and a library declares `game`; `null`
-  reads nothing. A `.tilua` file matches the Luau file it compiles to —
-  under `outDir`, where the output has its own.
 - **`output`** — the compiler's: how many files to write (`"single"`, the
   default; `"chunks"`, which also writes a file for what only an `import()`
   reaches; or `"files"`, every file under `rootDir` compiled to one of its
@@ -155,10 +144,10 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
 | `resolveTypeLibraries(config, host?)` | the `.d.tilua` files to load, in order; the lowerings; the libraries' options |
 | `moduleCandidates(from, specifier, config?)` / `resolveModulePath(...)` | what an `import` means |
 | `importExpressions(program)` | every `import("...")` written in a file |
-| `sourceMapTypes(text, path, { classes })` | the tree's types, and `scriptFor(file)` |
+| `libraryDeclarations(config, libraries, libs, host?)` | what the libraries declare for this project (below): `programs`, and `fileDeclarations(file)` |
 
 Every problem comes back as `{ file, message, line, column }`, pointing into
-the config (or sourcemap) it is about. `host` reads files — pass your own to
+the config (or a file it names) it is about. `host` reads files — pass your own to
 read unsaved editor buffers or to record what was read.
 
 `typeof v` is the language's own, an operator like `not` and `#`: it needs no
@@ -392,7 +381,9 @@ type from the call, a list a callback returns where the call reads its result
 from is the tuple it is, and `map` keeps a tuple's length. A table's are `keys`, `values` and `entries`, which answer a tuple
 in the order the table's type wrote its members, not `string[]` as
 JavaScript's `Object.keys` does; the analyzer supplies that order as
-`ObjectKeys<T>`, `ObjectValues<T>` and `ObjectEntries<T>`. A member of a
+`ObjectKeys<T>`, `ObjectValues<T>` and `ObjectEntries<T>`. `ClassName<T>`
+is the name a `declare class` was declared with, as a string literal — a key a
+library can look its classes up by in a table of its own. A member of a
 value's own with the same name is what a call reaches, and a class instance,
 which has a metatable of its own, has none of them.
 
@@ -475,6 +466,41 @@ top by, where the `runtime` goes, a `prelude` run first in a file, and which
 files are a `script` the host runs, which nothing may import.
 `@tilua-types/roblox` answers from a Rojo project.
 
+Some types depend on the project, not only on the library: Roblox's `game` is
+the place the project builds, and each script's `script` is that file's own
+instance. A library that knows how to read them off the project names a
+second module, which the parser, the compiler and the editor load (with
+`require`: an ES module without top-level `await` is fine) and ask for
+`.d.tilua` source to load after the libraries:
+
+```json
+"tilua": { "types": "index.d.tilua", "declarations": "declarations.mjs" }
+```
+
+```js
+// @ts-check
+/** @type {import("@tilua/parser").DeclarationsPlugin} */
+export default {
+    project({ config, options, host, classes, membersOf, declares }) {
+        const text = host.readFile(join(config.directory, "tree.json"))
+        if (text === undefined) return undefined
+        return {
+            source: "declare class Tree_Root extends Folder { ... }\ndeclare root: Tree_Root",
+            shownAsBase: ["Tree_Root"],                      // printed as `Folder`
+            fileSource: ({ source, output }) => undefined,   // what only one file sees
+            problems: [],                                    // { message, option? | file?, line?, column? }
+        }
+    },
+}
+```
+
+It reads the project through `host`, so the editor sees every file it read
+and asks again when one changes; `classes` and `membersOf` say what the
+libraries declare. A class named in `shownAsBase` is printed as the class it
+extends, and is still a type of its own. `libraryDeclarations` asks every
+library that has one; `@tilua-types/roblox` answers with the project's
+instance tree.
+
 A library adds options to `tilua.config.json` by declaring them:
 
 ```json
@@ -485,7 +511,8 @@ A library adds options to `tilua.config.json` by declaring them:
 ```
 
 An option has a `type` (`"boolean"`, `"number"` or `"string"`), and may have
-a `default`, `values` it is limited to, and a `description`. The config sets
+a `default`, `values` it is limited to, `nullable: true` to take `null` as
+well, and a `description`. The config sets
 it as it sets its own (`"typedExports": false`); a value of the wrong type is
 reported, and the default kept. Every hook is told its library's own options
 as `options`, and `resolveTypeLibraries` lists them all, declared and set.
@@ -1380,7 +1407,6 @@ analyzeTypes(program, scopes, {
 ## Known limitations
 
 - `export * as ns from` is not supported.
-- A sourcemap child whose name is not an identifier (`"My Part"`) is not typed.
 
 ## Development
 
@@ -1394,4 +1420,5 @@ npm run typecheck
 `smoketest/` is the test suite. Each file annotates its bindings with the type
 they should infer to, so a wrong result surfaces as a diagnostic rather than
 something to eyeball. `scripts/project.test.ts` covers configs, type
-libraries, import paths and sourcemaps against an in-memory file system.
+libraries, import paths and libraries' declarations, mostly against an
+in-memory file system.

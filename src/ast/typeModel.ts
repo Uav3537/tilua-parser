@@ -202,8 +202,10 @@ export interface ClassInfo {
      *  Without it — a `class` the program writes — every parameter is taken
      *  as covariant. */
     variance?: () => readonly ClassVariance[] | undefined
-    /** What the class is called to a reader, where that is not `name`: an
-     *  instance of a sourcemap's tree (`TREE_CLASS_PREFIX`) is its Roblox class. */
+    /** What the class is called to a reader, where that is not `name`: a
+     *  class a library's declarations show as the class it extends
+     *  (`DeclarationsAnswer.shownAsBase`) — a node of Roblox's instance tree
+     *  is its Roblox class. */
     shown?: string
     /** A `class` the program writes, whose instances are Lua tables — as
      *  opposed to a `declare class`, a value the host made (a Roblox
@@ -211,9 +213,14 @@ export interface ClassInfo {
     runtime?: boolean
 }
 
-/** How the classes a sourcemap's tree turns into are named. Each is one node of
- *  one place, so the name has to be unique — and means nothing to a reader. */
-export const TREE_CLASS_PREFIX = "SourceMap_"
+/** The classes shown as the class they extend (`ClassInfo.shown`), by name:
+ *  what lets a name be printed without looking its class up first. */
+const shownAsBase = new Set<string>()
+
+/** Show the class `name` as the class it extends. */
+export function markShownAsBase(name: string): void {
+    shownAsBase.add(name)
+}
 
 export function isClassType(t: Type): t is ObjectType & { class: ClassInfo } {
     return t.kind === "object" && t.class !== undefined
@@ -908,6 +915,11 @@ export function unify(param: Type, arg: Type, vars: Set<string>, out: Map<string
             for (const m of param.types) unify(m, arg, vars, out)
             return
         }
+        case "intersection":
+            // `A & string` given `"a"`: the value is each member, so each
+            // member that carries a var reads it whole — `A` is `"a"`.
+            for (const m of param.types) if (containsTypeParam(m)) unify(m, arg, vars, out, how)
+            return
     }
 }
 
@@ -2336,7 +2348,7 @@ export function typeKey(t: Type): string {
 /** The name of a class or alias, as a reader knows it. */
 function shownName(t: ObjectType | GenericRefType): string {
     const name = t.name!
-    if (formattingKey || !name.startsWith(TREE_CLASS_PREFIX)) return name
+    if (formattingKey || !shownAsBase.has(name)) return name
     const type = t.kind === "genericRef" ? t.origin?.expand(t) ?? expandAlias?.(t) : t
     return type?.kind === "object" ? type.class?.shown ?? name : name
 }

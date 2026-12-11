@@ -24,11 +24,6 @@ export interface TiluaConfig {
     readonly paths: Readonly<Record<string, readonly string[]>>
     /** Where `paths` targets resolve from, absolute. The config's folder unless set. */
     readonly baseUrl: string
-    /** Absolute path of the instance tree's source — a Rojo sourcemap, or a
-     *  Rojo project (`*.project.json`) — or `null` for none. `undefined` when
-     *  the config does not say: the `default.project.json` beside it is read,
-     *  if there is one (see `sourceMapOf`). */
-    readonly sourceMap: string | null | undefined
     /** How many files the compiler writes. `"single"` (the default) is one
      *  file holding every module. `"chunks"` keeps what the entry imports in
      *  the entry's file and writes what only an `import()` reaches to files of
@@ -89,7 +84,7 @@ export function outputPathOf(config: TiluaConfig, file: string): string {
 export type OutputMode = "single" | "chunks" | "files"
 
 export interface ConfigProblem {
-    /** The file the problem is about: a config file, or a sourcemap it names. */
+    /** The file the problem is about: a config file, or a file it names. */
     readonly file: string
     readonly message: string
     /** 1-based position in `file`, when the problem has one. */
@@ -133,7 +128,7 @@ export function findConfig(file: string, host: ProjectHost = nodeHost): ConfigLo
 
 /** The options every project has. A type library may declare more. */
 export const CONFIG_OPTIONS = [
-    "types", "paths", "baseUrl", "sourceMap", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify",
+    "types", "paths", "baseUrl", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify",
 ] as const
 const OUTPUTS = ["single", "chunks", "files"] as const
 
@@ -192,12 +187,6 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
     if (options.baseUrl !== undefined) {
         if (typeof options.baseUrl === "string") baseUrl = resolve(directory, options.baseUrl)
         else problem("baseUrl", "'baseUrl' must be a string")
-    }
-
-    let sourceMap: string | null | undefined = options.sourceMap === null ? null : undefined
-    if (options.sourceMap !== undefined && options.sourceMap !== null) {
-        if (typeof options.sourceMap === "string") sourceMap = resolve(directory, options.sourceMap)
-        else problem("sourceMap", "'sourceMap' must be a path string, or null for none")
     }
 
     // The output is Lua that runs anywhere; what more a Lua has is said by
@@ -265,7 +254,7 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
 
     return {
         config: {
-            path: file, directory, source, types, paths, baseUrl, sourceMap, output, rootDir, outDir, noLib, treeShaking, lineMap,
+            path: file, directory, source, types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap,
             indent, minify, libraryOptions,
         },
         problems,
