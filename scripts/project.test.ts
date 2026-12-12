@@ -2921,6 +2921,84 @@ function g() {
             narrowedParams.bindings.strings, narrowedParams.bindings.first, narrowedParams.bindings.each, narrowedParams.bindings.walked, narrowedParams.bindings.anyList],
         [[], "T & unknown[]", "number", "T & nil", "(T & nil) | (T & (nil | false))",
             "T & string[]", "string", "string", "string", "unknown[]"])
+    // A function made in a narrowed branch runs later: a name it reads stays
+    // narrowed only if nothing writes it after the function is made.
+    const captured = analyze([
+        "declare function later(f: () => void): nil",
+        "declare function get(): string | number",
+        "function writtenAfter() {",
+        "    let v: string | number = \"a\"",
+        "    if (typeof v == \"string\") { later(() => { const afterWrite = v }) }",
+        "    v = 1",
+        "}",
+        "function writtenInside() {",
+        "    let v: string | number = \"a\"",
+        "    if (typeof v == \"string\") later(() => { const writtenElsewhere = v })",
+        "    const reset = () => { v = 1 }",
+        "}",
+        "function inLoop() {",
+        "    let v: string | number = 1",
+        "    while (true) {",
+        "        v = get()",
+        "        if (typeof v == \"string\") later(() => { const looped = v })",
+        "    }",
+        "}",
+        "function stays(p: string | number) {",
+        "    let w = get()",
+        "    if (typeof p ~= \"string\" or typeof w ~= \"string\") return",
+        "    later(() => { const param = p; const last = w })",
+        "}",
+    ].join("\n"))
+    check("narrowing: a function made in a branch keeps what nothing writes again",
+        [captured.errors, captured.bindings.afterWrite, captured.bindings.writtenElsewhere, captured.bindings.looped,
+            captured.bindings.param, captured.bindings.last],
+        [[], "string | number", "string | number", "string | number", "string", "string"])
+    // A `const` holding a test narrows where it is read, as TypeScript's
+    // aliased conditions do, while what it tested is never written again.
+    const aliased = analyze([
+        "function f(v: string | number, kind: \"string\" | \"boolean\") {",
+        "    const t = typeof v",
+        "    if (t == \"string\") { const viaTypeof = v } else { const viaTypeofElse = v }",
+        "    const isText = typeof v == \"string\"",
+        "    if (isText) { const viaTest = v } else { const viaTestElse = v }",
+        "    if (not isText) { const viaNot = v }",
+        "    const s = \"string\"",
+        "    if (typeof v == s) { const viaConst = v }",
+        "    if (typeof v == kind) { const viaUnion = v } else { const viaUnionElse = v }",
+        "}",
+        "function g(x: string | number, o: { a: string | number }) {",
+        "    let v = x",
+        "    const isText = typeof v == \"string\"",
+        "    const fieldIsText = typeof o.a == \"string\"",
+        "    v = 1",
+        "    if (isText) { const rewritten = v }",
+        "    if (fieldIsText) { const field = o.a }",
+        "}",
+    ].join("\n"))
+    check("narrowing: a `const` holding a test narrows where it is read",
+        [aliased.errors, aliased.bindings.viaTypeof, aliased.bindings.viaTypeofElse, aliased.bindings.viaTest, aliased.bindings.viaTestElse,
+            aliased.bindings.viaNot, aliased.bindings.viaConst, aliased.bindings.viaUnion, aliased.bindings.viaUnionElse,
+            aliased.bindings.rewritten, aliased.bindings.field],
+        [[], "string", "number", "string", "number", "number", "string", "string", "string | number",
+            "number", "string | number"])
+    const typeofTests = analyze([
+        "type Signal = { Connect: (self: Signal, f: () => void) => nil }",
+        "type TypeofNames = { Signal: Signal }",
+        "declare s: { Connect: (self: unknown, f: () => void) => nil, extra: number }",
+        "declare u: unknown",
+        "function f(v: string | nil) {",
+        "    if (typeof v) { }",
+        "    if (typeof v == nil) { }",
+        "}",
+        "const answers = typeof s",
+        "if (typeof u == \"Signal\") { const signal = u }",
+        "if (typeof s == \"object\") { const asTable = s }",
+    ].join("\n"))
+    check("typeof: always truthy, never nil, and a library's shape that a table may also be",
+        [typeofTests.errors, typeofTests.bindings.answers, typeofTests.bindings.signal, typeofTests.bindings.asTable],
+        [["'typeof' always answers a string, which is always truthy: this test always passes. Only 'nil' and 'false' are falsy",
+            "This comparison is always false: 'typeof' answers a name, never nil. Compare with \"nil\""],
+            "\"Signal\" | \"object\"", "Signal", "{ Connect: (self: unknown, f: () => void) => nil, extra: number }"])
     // What a schema library such as @tilua-types/zod leans on: a guard read
     // off a generic shape, a rest parameter's constraint, an alias of shapes
     // joined that is named by what fills it, and `{}` adding nothing.

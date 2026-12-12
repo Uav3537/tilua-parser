@@ -166,7 +166,16 @@ type TypeofNames = { Vector3: Vector3, Instance: Instance }
 ```
 
 Each property is the name `typeof` gives a value of the property's type; a
-value several fit (a `Part` is an `Instance`) is the first one's.
+value several fit (a `Part` is an `Instance`) is the first one's. A property
+whose type is a shape rather than a declared class (Roblox's
+`RBXScriptSignal`) is judged by its members' names, and a value with them may
+still be a table of the program's: it answers that name or `"object"`.
+
+`typeof v` is compared with a string written there, or with a value whose
+type is one (`const kind = "string"`) or a union of them (`typeof v == kind`
+with `kind: "string" | "number"` narrows only the equal branch). `typeof v ==
+nil` is a warning, as it never holds, and `if (typeof v)` an error, as it
+always does.
 `TypeAnalysis.typeofTables` lists each `typeof v` whose `v` is, by its type,
 an array or an object wherever it is a table — what a compiler need not find
 out as the program runs.
@@ -1154,6 +1163,17 @@ early return, `break`/`continue`, `throw`, `error()` (declared `=> never`), user
 guards (`v is T`), one-sided guards as in Flow (`implies v is T`: a true answer
 narrows `v`, a false one says nothing — the array `includes` is one), and
 assertion signatures (`asserts v`).
+
+As in TypeScript 4.4, a `const` holding a test narrows where it is read:
+`const isText = typeof v == "string"`, then `if (isText)`, and `const kind =
+typeof v`, then `if (kind == "string")`. Only while every name in the test is
+never written again, and the test reads no field — anything between may have
+changed one.
+
+A function written in a narrowed branch runs later, so it sees a name narrowed
+only where nothing can change it by then, as in TypeScript 5.4: a `const`, or a
+`let` or parameter that nothing writes after the function is made — no code
+further on, no lap of a loop around both, and no function at all.
 
 Reading a member of, indexing or calling a value that may be nil is an error
 until a check narrows the nil away, as with TypeScript's `strictNullChecks`:

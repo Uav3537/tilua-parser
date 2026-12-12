@@ -5585,7 +5585,7 @@ class TypeAnalyzer {
     }
 
     private visitFunctionBodyInner(func: FunctionBody, outerEnv: FlowEnv, returns?: Type[]): void {
-        const env = functionEnv(outerEnv)
+        const env = this.closureEnv(outerEnv, func)
         for (const p of func.params) {
             if (p.pattern) {
                 const type = this.paramType(p, env)
@@ -6533,7 +6533,7 @@ class TypeAnalyzer {
             })
             // Infer the return type with the parameters bound, so `return { x: p }`
             // sees `p`'s type rather than `any`.
-            const bodyEnv = functionEnv(env)
+            const bodyEnv = this.closureEnv(env, func)
             for (const p of func.params) {
                 if (p.pattern) this.bindPattern(p.pattern, this.paramType(p, bodyEnv), bodyEnv, "keep")
                 else {
@@ -9724,6 +9724,9 @@ class TypeAnalyzer {
     // Narrowing
     // --------------------------------------------------------
 
+    /** How many aliased conditions deep `applyNarrowing` is reading. */
+    private aliasDepth = 0
+
     private narrowFromCondition(cond: Expression, env: FlowEnv): { whenTrue: FlowEnv; whenFalse: FlowEnv } {
         const whenTrue = forkEnv(env)
         const whenFalse = forkEnv(env)
@@ -9792,6 +9795,13 @@ class TypeAnalyzer {
                 yes: narrowTruthy(cur),
                 no: narrowFalsy(cur),
             }))
+            // `const isText = typeof v == "string"`, then `if (isText)`: the
+            // test it holds narrows as if written here.
+            const aliased = this.aliasDepth < 5 ? this.aliasedCondition(cond) : undefined
+            if (aliased) {
+                this.aliasDepth++
+                try { this.applyNarrowing(aliased, env, t, f) } finally { this.aliasDepth-- }
+            }
         }
         // A truthy optional chain did not short-circuit: `if a?.b then` means
         // `a` is not nil in the true branch.
@@ -9886,6 +9896,17 @@ class TypeAnalyzer {
             : []
     }
 
+    private typeofShapesCache: [string, Type][] | undefined
+
+    /** The names a library gives that are a shape, not a class: no table
+     *  of the program's is a class, but one may have a shape's members. */
+    private typeofLibraryShapes(): [string, Type][] {
+        return this.typeofShapesCache ??= this.typeofLibraryNames().filter(([, type]) => {
+            const t = this.expand(type)
+            return t.kind === "object" && !t.class && t.properties.size > 0
+        })
+    }
+
     /** The names `typeof` can answer for a value of type `raw`, or
      *  `undefined` where the type does not say. */
     private typeofNamesOf(raw: Type, depth = 0): Set<string> | undefined {
@@ -9902,8 +9923,20 @@ class TypeAnalyzer {
                 // A class a library declared is whatever the library says it
                 // is; anything else — a class of the program's included — is
                 // a table.
-                const named = t.class && this.typeofLibraryNames().find(([, type]) => isAssignable(t, type))
-                return new Set([named ? named[0] : "object"])
+                if (t.class) {
+                    const named = this.typeofLibraryNames().find(([, type]) => isAssignable(t, type))
+                    return new Set([named ? named[0] : "object"])
+                }
+                // A shape a library names — Roblox's `RBXScriptSignal` — is
+                // its value, or a table of the program's with those members.
+                // Judged by the members' names: `RBXScriptSignal<[]>` is no
+                // `RBXScriptSignal<any[]>` by its methods' types, and is one.
+                const shapes = this.typeofLibraryShapes().filter(([, type]) => {
+                    const shape = this.expand(type)
+                    return shape.kind === "object" &&
+                        [...shape.properties].every(([key, p]) => p.optional || t.properties.has(key))
+                })
+                return new Set([...shapes.map(([name]) => name), "object"])
             }
             case "union": {
                 const all = new Set<string>()
@@ -9931,6 +9964,18 @@ class TypeAnalyzer {
     private checkTypeofName(node: Expression, typeofSide: Expression, nameSide: Expression): boolean {
         const test = unwrapParens(typeofSide)
         if (test.type !== "UnaryExpression" || test.operator !== "typeof") return false
+        // `typeof v == nil`: it answers a name, never nil — `"nil"` was meant.
+        if (unwrapParens(nameSide).type === "NilLiteral") {
+            if (this.emitDiagnostics) {
+                const op = node.type === "BinaryExpression" ? node.operator : "=="
+                this.diagnostics.push({
+                    node,
+                    severity: "warning",
+                    message: `This comparison is always ${op === "==" ? "false" : "true"}: 'typeof' answers a name, never nil. Compare with "nil"`,
+                })
+            }
+            return true
+        }
         const name = this.asLiteral(unwrapParens(nameSide))
         if (typeof name !== "string") return false
         // As a test against nil is never idle: an element read past the end
@@ -9955,43 +10000,86 @@ class TypeAnalyzer {
         testSide: Expression, nameSide: Expression,
         yes: FlowEnv, no: FlowEnv, env: FlowEnv,
     ): boolean {
-        const test = unwrapParens(testSide)
-        if (test.type !== "UnaryExpression" || test.operator !== "typeof") return false
-        const name = this.asLiteral(unwrapParens(nameSide))
-        if (typeof name !== "string") return false
-        const answered = this.typeofTypes().get(name)
-        if (!answered) return true
+        const test = this.typeofTest(testSide)
+        if (!test) return false
+        const named = this.typeofNamesCompared(nameSide, env)
+        if (!named) return false
+        const known = named.filter(name => this.typeofTypes().has(name))
+        if (!known.length) return true
+        if (this.refKeyOf(test.argument) !== undefined) {
+            this.narrowRef(test.argument, env, yes, no, cur => {
+                const splits = known.map(name => this.splitByTypeof(cur, name))
+                // Against one of several names — `typeof v == kind`, `kind`
+                // being `"string" | "number"` — the test failing rules none out.
+                return {
+                    yes: union(splits.map(s => s.yes)),
+                    no: named.length === 1 ? splits[0].no : cur,
+                }
+            })
+        }
+        // `typeof a?.b == "string"` got as far as `b`: `a` is not nil there.
+        if (named.length === 1) this.narrowOptionalLinks(test.argument, env, named[0] === "nil" ? no : yes)
+        return true
+    }
+
+    /** `typeof x`, written here or held by a `const` whose `x` is never
+     *  written again: `const kind = typeof v`, then `if (kind == "string")`. */
+    private typeofTest(side: Expression): Extract<Expression, { type: "UnaryExpression" }> | undefined {
+        const test = unwrapParens(side)
+        if (test.type === "UnaryExpression" && test.operator === "typeof") return test
+        const held = this.aliasedCondition(test)
+        if (!held) return undefined
+        const inner = unwrapParens(held)
+        return inner.type === "UnaryExpression" && inner.operator === "typeof" ? inner : undefined
+    }
+
+    /** The names a `typeof` is compared with: a string written there, or
+     *  a value whose type is one string or a union of them. */
+    private typeofNamesCompared(side: Expression, env: FlowEnv): string[] | undefined {
+        const inner = unwrapParens(side)
+        const written = this.asLiteral(inner)
+        if (written !== undefined) return typeof written === "string" ? [written] : undefined
+        const type = this.typeOf.get(inner) ?? (this.refKeyOf(inner) !== undefined ? this.typeAtRef(inner, env) : undefined)
+        if (!type) return undefined
+        const t = this.expand(type)
+        const members = (t.kind === "union" ? t.types : [t]).map(m => this.expand(m))
+        const names: string[] = []
+        for (const m of members) {
+            if (m.kind !== "literal" || typeof m.value !== "string") return undefined
+            names.push(m.value)
+        }
+        return names.length ? names : undefined
+    }
+
+    /** What of `cur` answers `name` (`yes`) and what may not (`no`). */
+    private splitByTypeof(cur: Type, name: string): { yes: Type; no: Type } {
+        const answered = this.typeofTypes().get(name)!
         // What the type says nothing about — `unknown`, a type parameter — is
         // narrowed to the name's own type. Ruling a table out of it is left
         // alone: `unknown` less every object would have no array left in it.
         const opaque = answered.kind !== "unknown"
         const subtracts = opaque && name !== "array" && name !== "object"
-        const members = (cur: Type): Type[] => {
-            const t = this.expand(cur)
-            return t.kind === "union" ? t.types.flatMap(members) : [t]
+        const members = (t: Type): Type[] => {
+            const x = this.expand(t)
+            return x.kind === "union" ? x.types.flatMap(members) : [x]
         }
-        if (this.refKeyOf(test.argument) !== undefined) {
-            this.narrowRef(test.argument, env, yes, no, cur => {
-                const kept: Type[] = []
-                const dropped: Type[] = []
-                for (const member of members(cur)) {
-                    const names = this.typeofNamesOf(member)
-                    if (!names) {
-                        kept.push(opaque ? narrowTo(member, answered) : member)
-                        dropped.push(subtracts ? narrowExclude(member, answered) : member)
-                        continue
-                    }
-                    // `T extends number | string` that answered "string" is
-                    // the `T` that is a string, `T & string`.
-                    if (names.has(name)) kept.push(member.kind === "typeParam" && names.size > 1 ? narrowTo(member, answered) : member)
-                    if (!(names.size === 1 && names.has(name))) dropped.push(member)
-                }
-                return { yes: union(kept), no: union(dropped) }
-            })
+        const kept: Type[] = []
+        const dropped: Type[] = []
+        for (const member of members(cur)) {
+            const names = this.typeofNamesOf(member)
+            if (!names) {
+                kept.push(opaque ? narrowTo(member, answered) : member)
+                dropped.push(subtracts ? narrowExclude(member, answered) : member)
+                continue
+            }
+            // `T extends number | string` that answered "string" is the `T`
+            // that is a string, `T & string`. A shape a library names —
+            // `RBXScriptSignal` — may also be a table of the program's that
+            // has its members: that answers "object", and is itself still.
+            if (names.has(name)) kept.push(member.kind === "typeParam" && names.size > 1 ? narrowTo(member, answered) : member)
+            if (!(names.size === 1 && names.has(name))) dropped.push(member)
         }
-        // `typeof a?.b == "string"` got as far as `b`: `a` is not nil there.
-        this.narrowOptionalLinks(test.argument, env, name === "nil" ? no : yes)
-        return true
+        return { yes: union(kept), no: union(dropped) }
     }
 
     /** Declaration-driven `kind(x) == "number"`.
@@ -10638,6 +10726,9 @@ class TypeAnalyzer {
                 case "StringLiteral":
                 case "InterpolatedStringExpression": return "A string, even an empty one,"
                 case "NumberLiteral": return "A number, even 0,"
+                case "UnaryExpression": return inner.operator === "typeof"
+                    ? "'typeof' always answers a string, which"
+                    : undefined
                 default: return undefined
             }
         })()
@@ -11509,6 +11600,184 @@ class TypeAnalyzer {
         return this.bindingByDecl.get(node as object) ??
             this.bindingByPos.get(posKey(name, node.line.start, node.column.start))
     }
+
+    // --------------------------------------------------------
+    // Where each name is written, and what a `const` holds
+    // --------------------------------------------------------
+
+    private bindingFactsCache: BindingFacts | undefined
+
+    /** One walk of the program: every place a name is assigned again, and
+     *  the value each plain `const` was given. */
+    private bindingFacts(): BindingFacts {
+        if (this.bindingFactsCache) return this.bindingFactsCache
+        const writes = new Map<BindingId, WriteSite[]>()
+        const constInits = new Map<BindingId, Expression>()
+        const functions: FunctionBody[] = []
+        const loops: BaseNode[] = []
+        const write = (node: Identifier | IdentifierPattern): void => {
+            const id = this.scopes.bindingOf.get(node)
+            if (id === undefined) return
+            const site: WriteSite = { at: node, functions: [...functions], loops: [...loops] }
+            const list = writes.get(id)
+            if (list) list.push(site)
+            else writes.set(id, [site])
+        }
+        // Every name a destructuring assignment writes; a field or an
+        // element it writes into is no name's.
+        const writePattern = (node: unknown): void => {
+            if (!node || typeof node !== "object") return
+            if (Array.isArray(node)) return node.forEach(writePattern)
+            const record = node as { type?: string }
+            if (record.type === "IdentifierPattern") return write(node as IdentifierPattern)
+            if (record.type === "MemberExpression" || record.type === "IndexExpression") return
+            for (const [key, value] of Object.entries(node)) {
+                if (key !== "line" && key !== "column" && key !== "default" && key !== "typeAnnotation") writePattern(value)
+            }
+        }
+        const visit = (node: unknown): void => {
+            if (!node || typeof node !== "object") return
+            if (Array.isArray(node)) return node.forEach(visit)
+            const record = node as { type?: string } & BaseNode
+            switch (record.type) {
+                case "AssignmentStatement": {
+                    const target = (node as { target: Expression | BindingTarget }).target
+                    if (target.type === "Identifier") write(target)
+                    else if (target.type === "ObjectPattern" || target.type === "ArrayPattern") writePattern(target)
+                    break
+                }
+                case "CompoundAssignmentStatement": {
+                    const target = (node as { target: Expression }).target
+                    if (target.type === "Identifier") write(target)
+                    break
+                }
+                case "VariableDeclaration": {
+                    const declaration = node as VariableDeclaration
+                    if (declaration.kind === "const" && declaration.name.type === "IdentifierPattern" && declaration.init) {
+                        const id = this.bindingIdByName(declaration.name.name, declaration.name)
+                        if (id !== undefined) constInits.set(id, declaration.init)
+                    }
+                    break
+                }
+            }
+            const isFunction = record.type === "FunctionBody"
+            const isLoop = record.type === "WhileStatement" || record.type === "RepeatStatement" ||
+                record.type === "NumericForStatement" || record.type === "GenericForStatement"
+            if (isFunction) functions.push(node as FunctionBody)
+            if (isLoop) loops.push(record)
+            for (const [key, value] of Object.entries(node)) {
+                if (key !== "line" && key !== "column" && value && typeof value === "object") visit(value)
+            }
+            if (isFunction) functions.pop()
+            if (isLoop) loops.pop()
+        }
+        visit(this.program.body)
+        return this.bindingFactsCache = { writes, constInits }
+    }
+
+    /** The state a function written here starts in (`functionEnv`), less
+     *  what a name was narrowed to that it may no longer be by the time the
+     *  function runs. A name is kept narrowed only where nothing writes it
+     *  after the function is made — none of the code that follows, no lap of
+     *  a loop around both, no function at all — as TypeScript reasons. */
+    private closureEnv(env: FlowEnv, func: FunctionBody): FlowEnv {
+        const out = functionEnv(env)
+        for (const key of [...out.keys()]) {
+            if (!key.startsWith("$") || /[.#[]/.test(key)) continue
+            if (!this.stableIn(Number(key.slice(1)), func)) out.delete(key)
+        }
+        return out
+    }
+
+    /** Does what `id` is narrowed to where `func` is written still hold
+     *  whenever `func` runs? */
+    private stableIn(id: BindingId, func: FunctionBody): boolean {
+        const binding = this.scopes.bindings.get(id)
+        if (!binding) return false
+        if (binding.isConst) return true
+        const sites = this.bindingFacts().writes.get(id)
+        if (!sites?.length) return true
+        const declared = binding.declarationNode
+        for (const site of sites) {
+            // The function the name belongs to: the innermost one around the
+            // write that also holds the declaration. A write inside a function
+            // nested in that one may run at any time.
+            let owner = -1
+            if (declared) {
+                for (let i = site.functions.length - 1; i >= 0; i--) {
+                    if (holds(site.functions[i], declared)) { owner = i; break }
+                }
+            }
+            if (owner < site.functions.length - 1) return false
+            // A write in a loop the name was declared outside of comes round
+            // again: it is as late as the loop's end.
+            let end: { line: number; column: number } = { line: site.at.line.start, column: site.at.column.start }
+            for (const loop of site.loops) {
+                if (owner >= 0 && !holds(site.functions[owner], loop)) continue
+                if (declared && holds(loop, declared)) continue
+                end = { line: loop.line.end, column: loop.column.end }
+                break
+            }
+            if (!before(end, { line: func.line.start, column: func.column.start })) return false
+        }
+        return true
+    }
+
+    /** The condition a `const` was given, where reading it again later still
+     *  tells what it told then: `const isText = typeof v == "string"`, then
+     *  `if (isText)`. Every name in it must never be written again, and it
+     *  may read no field, as TypeScript asks of an aliased condition. */
+    private aliasedCondition(expr: Expression): Expression | undefined {
+        const inner = unwrapParens(expr)
+        if (inner.type !== "Identifier") return undefined
+        const id = this.bindingIdOf(inner)
+        if (id === undefined || !this.scopes.bindings.get(id)?.isConst) return undefined
+        const init = this.bindingFacts().constInits.get(id)
+        if (!init) return undefined
+        let stable = true
+        const check = (node: unknown): void => {
+            if (!stable || !node || typeof node !== "object") return
+            if (Array.isArray(node)) return node.forEach(check)
+            const record = node as { type?: string }
+            if (record.type === "FunctionBody") return
+            // A field may be written by anything between, a call above all.
+            if (record.type === "MemberExpression" || record.type === "IndexExpression") {
+                stable = false
+                return
+            }
+            if (record.type === "Identifier") {
+                const used = this.bindingIdOf(node as Identifier)
+                const binding = used === undefined ? undefined : this.scopes.bindings.get(used)
+                if (binding && !binding.isConst && this.bindingFacts().writes.get(used!)?.length) stable = false
+            }
+            for (const [key, value] of Object.entries(node)) {
+                if (key !== "line" && key !== "column" && value && typeof value === "object") check(value)
+            }
+        }
+        check(init)
+        return stable ? init : undefined
+    }
+}
+
+/** A place a name is assigned again, with the functions and loops around it,
+ *  outermost first. */
+type WriteSite = { at: BaseNode; functions: FunctionBody[]; loops: BaseNode[] }
+
+type BindingFacts = {
+    writes: Map<BindingId, WriteSite[]>
+    constInits: Map<BindingId, Expression>
+}
+
+/** Is `a` before `b`, by where each starts? */
+function before(a: { line: number; column: number }, b: { line: number; column: number }): boolean {
+    return a.line < b.line || (a.line === b.line && a.column < b.column)
+}
+
+/** Does `outer` span where `inner` starts? */
+function holds(outer: BaseNode, inner: BaseNode): boolean {
+    const at = { line: inner.line.start, column: inner.column.start }
+    return !before(at, { line: outer.line.start, column: outer.column.start }) &&
+        !before({ line: outer.line.end, column: outer.column.end }, at)
 }
 
 /** Every type name a definitions file declares — a class, an alias or a
