@@ -7,7 +7,7 @@
  */
 import { join, resolve, sep } from "node:path"
 import {
-    findConfig, loadConfig, resolveTypeLibraries, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
+    findConfig, loadConfig, resolveTypeLibraries, libraryModuleIndex, libraryGlobals, isModuleLibrary, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives,
     type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
@@ -3426,6 +3426,57 @@ function g() {
             "Expected 3 arguments, got 4",
         ])
 
+    // A trailing parameter whose type takes `void` may be left out, as in
+    // TypeScript: `Fire(value: T)` on a `Signal<void>` is called `Fire()`,
+    // and a generic body can still pass its `T`. A `T` not yet known need
+    // not be `void`, so there it is still required.
+    const voids = analyze([
+        'type Signal<T = void> = { Fire: (self: Signal<T>, value: T) => nil }',
+        'declare function make<T = void>(): Signal<T>',
+        'make():Fire()',
+        'make<number>():Fire(1)',
+        'make<number>():Fire()',
+        'function relay<T>(s: Signal<T>, value: T) { s:Fire(value) }',
+        'function bare<T>(s: Signal<T>) { s:Fire() }',
+        'declare function tail(a: number, b: void | string): nil',
+        'tail(1)',
+        'declare function head(a: void, b: number): nil',
+        'head(1)',
+    ].join("\n"))
+    check("arguments: a trailing parameter that takes void may be left out",
+        voids.errors, [
+            "Expected 1 argument, got 0",
+            "Expected 1 argument, got 0",
+            "Expected 2 arguments, got 1",
+        ])
+
+    // `return a = 1`: the assignment is made and its target returned, typed
+    // as what the target holds once assigned.
+    const returned = analyze([
+        'let a = 0',
+        'function set() { return a = 1 }',
+        'const n: string = set()',
+        'let s: string | nil',
+        'function fill(): string { return s ??= "d" }',
+        'function clear(): string { return s = nil }',
+        'const t = { n: 1 }',
+        'const bump = () => { return t.n += 2 }',
+        'const c = 1',
+        'function fixed() { return c = 2 }',
+        'function compare() { return a == 1 }',
+    ].join("\n"))
+    check("return: an assignment is made and its target returned",
+        returned.errors, [
+            "Cannot assign to 'c' — it is a const",
+            "Type 'number' is not assignable to 'string'",
+            "Type 'nil' is not assignable to 'string'",
+        ])
+    check("return: what an assignment returns is typed as its target",
+        [returned.bindings.bump, returned.bindings.compare], ["() => number", "() => boolean"])
+    check("return: a target that would run something when read again is refused",
+        parseWithRecovery("const t: number[] = []\nfunction k() { return 1 }\nfunction f() { return t[k()] = 5 }").errors.map(e => e.message),
+        ["Only a name, or a member of one, can be assigned and returned at once: assign first, then return (3:23)"])
+
     // A union of tuples is one of those lists: how a trailing argument is
     // made optional.
     const lists = analyze([
@@ -6401,6 +6452,122 @@ function g() {
             `{ [string]: { kind: "menu" } | { kind: "A", ok: boolean } | { kind: "B", ok: boolean } }`,
             `{ kind: "menu" } | { kind: "A", ok: boolean } | { kind: "B", ok: boolean }`,
         ])
+}
+
+
+// --- module libraries: imported, never global --------------------------------
+{
+    const ZOD = [
+        "export type z.ZodIssue = { path: string[], message: string }",
+        "type z.Hidden = number",
+        "export type z.infer<S extends { _output: unknown }> = S[\"_output\"]",
+        "export type z.ZodString = { _output: string, min: (self: z.ZodString, n: number) => z.ZodString }",
+        "export declare z: { string: () => z.ZodString, issue: () => z.ZodIssue }",
+    ].join("\n")
+    const files: Record<string, string> = {
+        "node_modules/@tilua-types/zod/package.json": JSON.stringify({ name: "@tilua-types/zod" }),
+        "node_modules/@tilua-types/zod/index.d.tilua": ZOD,
+        "node_modules/@tilua-types/luau/index.d.tilua": "declare luauThing: number",
+        "node_modules/other/package.json": JSON.stringify({ name: "other" }),
+        "node_modules/other/index.d.tilua": "export declare other: number",
+    }
+    const resolveWith = (config: object, imports: string[] = [], extra: Record<string, string> = {}) => {
+        const h = host({ ...files, ...extra, "tilua.config.json": JSON.stringify(config) })
+        const loaded = loadConfig(join(ROOT, "tilua.config.json"), h).config!
+        return resolveTypeLibraries(loaded, h, imports)
+    }
+    const shown = (r: ReturnType<typeof resolveWith>) => ({
+        files: r.files.map(rel),
+        modules: r.modules.map(m => [m.name, m.specifiers, m.library]),
+        problems: r.problems.map(p => p.message),
+    })
+    check("module library: loaded by an import, by its short name",
+        shown(resolveWith({ types: ["luau"] }, ["zod"])),
+        { files: ["node_modules/@tilua-types/luau/index.d.tilua", "node_modules/@tilua-types/zod/index.d.tilua"],
+            modules: [["@tilua-types/zod", ["@tilua-types/zod", "zod"], 1]], problems: [] })
+    check("module library: loaded by the project's dependencies",
+        shown(resolveWith({ types: [] }, [], { "package.json": JSON.stringify({ devDependencies: { "@tilua-types/zod": "^1.0.0" } }) })).modules,
+        [["@tilua-types/zod", ["@tilua-types/zod", "zod"], 0]])
+    check("module library: an unscoped package is imported by its own name",
+        shown(resolveWith({ types: [] }, ["other", "./local", "missing"])).modules,
+        [["other", ["other"], 0]])
+    check("module library: listing one in types says to import it",
+        shown(resolveWith({ types: ["zod"] })).problems,
+        [`'zod' is a module library: import it where it is used — import { ... } from "zod" — rather than list it in 'types'`])
+    check("module library: a scope pattern in types passes it over",
+        shown(resolveWith({ types: ["@tilua-types/*"] })).files,
+        ["node_modules/@tilua-types/luau/index.d.tilua"])
+
+    const zod = parse(ZOD)
+    const luau = parse("declare luauThing: number")
+    check("module library: told from a global one", [isModuleLibrary(zod), isModuleLibrary(luau)], [true, false])
+    check("module library: declares no global", libraryGlobals([luau, zod]), ["luauThing"])
+
+    const libraries = resolveWith({ types: ["luau"] }, ["zod"])
+    const libs = [luau, zod]
+    const analyze = (source: string, modules: Record<string, string> = {}) => {
+        const programs = new Map<string, ReturnType<typeof analyzeModule>>()
+        const moduleOf = (name: string): ReturnType<typeof analyzeModule> => {
+            let found = programs.get(name)
+            if (!found) {
+                const program = parse(modules[name])
+                const scopes = analyzeScopes(program, { builtinGlobals: libraryGlobals(libs), reportUndeclared: true, libraryExports: new Map([["z", "zod"]]) })
+                found = analyzeModule(program, scopes, { libs, libraryModules: libraryModuleIndex(libraries), resolveModule: s => (modules[s.replace("./", "")] !== undefined ? moduleOf(s.replace("./", "")).exports : undefined), reportUnknownTypes: true })
+                programs.set(name, found)
+            }
+            return found
+        }
+        const program = parse(source)
+        const scopes = analyzeScopes(program, { builtinGlobals: libraryGlobals(libs), reportUndeclared: true, libraryExports: new Map([["z", "zod"]]) })
+        const types = analyzeModule(program, scopes, {
+            libs, libraryModules: libraryModuleIndex(libraries), reportUnknownTypes: true,
+            resolveModule: s => (modules[s.replace("./", "")] !== undefined ? moduleOf(s.replace("./", "")).exports : undefined),
+        }).check()
+        const typeOf = (name: string) => {
+            for (const [id, type] of types.bindingType) if (scopes.bindings.get(id)!.name === name) return formatType(type)
+            return undefined
+        }
+        return { messages: [...scopes.diagnostics, ...types.diagnostics].map(d => d.message), typeOf }
+    }
+
+    {
+        const r = analyze(`import { z } from "zod"\nconst s = z.string()\nconst t: z.infer<typeof s> = "x"\nconst i: z.ZodIssue = z.issue()\nconst n = t`)
+        check("module library: imported by name, its value and types", [r.messages, r.typeOf("n"), r.typeOf("i")],
+            [[], "string", "z.ZodIssue"])
+    }
+    {
+        const r = analyze(`import { z } from "@tilua-types/zod"\nconst s = z.string()`)
+        check("module library: imported by its full name", [r.messages, r.typeOf("s")], [[], "z.ZodString"])
+    }
+    {
+        const r = analyze(`import { z as schema } from "zod"\nconst s = schema.string()\nconst t: schema.infer<typeof s> = "x"\nconst n = t\nconst bad: z.ZodIssue = schema.issue()`)
+        check("module library: renamed, its types come under the new name", [r.messages, r.typeOf("n")],
+            [[`Cannot find name 'z.ZodIssue' — import { z } from "zod"`], "string"])
+    }
+    {
+        const r = analyze(`const s = z.string()\nconst i: z.ZodIssue = s`)
+        check("module library: nothing of it without an import", r.messages,
+            [`Cannot find name 'z' — import { z } from "zod"`, `Cannot find name 'z.ZodIssue' — import { z } from "zod"`])
+    }
+    {
+        const r = analyze(`import * as Z from "zod"\nimport Def from "zod"`)
+        check("module library: no namespace or default import", r.messages,
+            [`A library's exports are imported by name: import { z } from "zod"`, `Module 'zod' has no default export`])
+    }
+    {
+        const r = analyze(`import { z } from "zod"\nconst h: z.Hidden = 1\nimport { nope } from "zod"`)
+        check("module library: only what it exports", r.messages,
+            [`Module 'zod' has no exported member 'nope'`])
+    }
+    {
+        const modules = { schema: `export { z } from "zod"`, again: `import { z } from "zod"\nexport { z as zz }` }
+        const r = analyze(`import { z } from "./schema"\nimport { zz } from "./again"\nconst s = z.string()\nconst t: z.infer<typeof s> = "x"\nconst n = t\nconst u: zz.ZodIssue = zz.issue()`, modules)
+        check("module library: re-exported, its types go along", [r.messages, r.typeOf("n"), r.typeOf("s")], [[], "string", "z.ZodString"])
+    }
+    {
+        const r = analyze(`import { z } from "./local"`, { local: `export const z = 1` })
+        check("module library: a module of the project of that name comes first", [r.messages, r.typeOf("z")], [[], "1"])
+    }
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

@@ -140,6 +140,9 @@ export interface DeclareStatement extends BaseNode {
     id: Identifier
     /** the declared value's type (function form is lowered to a FunctionTypeNode) */
     valueType: TypeNode
+    /** Written `export declare`: a definitions file with one is a module, and
+     *  what it declares is had by `import`, never as a global. */
+    exported?: boolean
 }
 
 /** `declare class Part extends BasePart { Shape: EnumItem }` — a *nominal*
@@ -564,6 +567,11 @@ export interface GenericForStatement extends BaseNode {
 export interface ReturnStatement extends BaseNode {
     type: "ReturnStatement"
     argument?: Expression
+    /** `return a = 1`, `return this.count += 1`: the assignment is made, and
+     *  what its target then holds is returned. `argument` is unset. The
+     *  target is a name, or a member or index of one with a name or literal
+     *  key, so reading it back runs nothing a second time. */
+    assignment?: AssignmentStatement | CompoundAssignmentStatement
 }
 
 /** `break`, or `break outer`: the loop of that label, from inside a loop

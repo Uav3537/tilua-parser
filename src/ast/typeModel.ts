@@ -219,7 +219,11 @@ const shownAsBase = new Set<string>()
 
 /** Show the class `name` as the class it extends. */
 export function markShownAsBase(name: string): void {
-    shownAsBase.add(name)
+    if (shownAsBase.has(name)) return
+    // A copy of its own: the name as parsed is a slice of the declarations'
+    // source, and this set lasts the process — each new name kept a whole
+    // instance tree's text (megabytes) alive, once per change to the tree.
+    shownAsBase.add(JSON.parse(JSON.stringify(name)) as string)
 }
 
 export function isClassType(t: Type): t is ObjectType & { class: ClassInfo } {

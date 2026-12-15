@@ -80,6 +80,21 @@ export interface LoweringPlugin {
      *  that rewrites calls keeps the rest of the program consistent with it. */
     globalValue?(value: GlobalValue): string | undefined
 
+    /** What a call of something this library exports — `z.string()` after
+     *  `import { z } from "zod"` — becomes. Asked of the library imported
+     *  alone, by the name it exports the value under, whatever the file
+     *  calls it: `import { z as s }` and `s.string()` is still `z.string`.
+     *  Only a module library is asked (its definitions file exports); with
+     *  no module to load at runtime, an import of it is what this says.
+     *  `undefined` asks `importValue` about the callee, and calls that. */
+    importCall?(call: ImportCall): CallLowering | undefined
+
+    /** What something this library exports, read as a value — `z`, or
+     *  `z.string` handed along — becomes: a Luau expression. Also what a
+     *  file that re-exports it (`export { z } from "zod"`) exports. A name
+     *  this answers nothing for cannot be built. */
+    importValue?(value: ImportValue): string | undefined
+
     /** What a file of the output hands to whoever loads it — a module's
      *  exports table: the entry's, for a bundle whose entry exports, and
      *  every module's with `"output": "files"`, where each is a file a script
@@ -205,6 +220,23 @@ export interface GlobalCall extends CallContext {
 export interface GlobalValue extends SiteContext {
     /** The global read. */
     readonly name: string
+    use(runtime: string): string
+}
+
+export interface ImportCall extends CallContext {
+    /** What is called, by the names the library exports it under:
+     *  `z.string`. */
+    readonly name: string
+    /** The name the file imported the library by: `zod`, or
+     *  `@tilua-types/zod`. */
+    readonly module: string
+}
+
+export interface ImportValue extends SiteContext {
+    /** What is read, by the names the library exports it under. */
+    readonly name: string
+    /** The name the file imported the library by. */
+    readonly module: string
     use(runtime: string): string
 }
 

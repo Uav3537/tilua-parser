@@ -9,6 +9,7 @@ import type {
 import { LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeScopes"
 import { preludeProgram } from "./prelude"
 import { standardLibrary } from "./standardLibrary"
+import { isModuleLibrary, libraryExportedTypes, libraryExportedValues, libraryTypeNames } from "./libraryModules"
 import {
     type Type, type ObjectProperty, type ObjectType, type FunctionType, type TypePredicate, type ClassInfo, type ClassVariance,
     type GenericRefType, type IntersectionType, type TypeOrigin, objectKeywordType,
@@ -19,7 +20,7 @@ import {
     isClassType,
     isPossiblyFalsy, isPossiblyTruthy, THIS_TYPE, withThis, tupleMeta, tupleLength, minLengthOf, tupleParams, type ArrayType, type TupleType,
     formatType, typeKey, mergeObjectMembers, withAliasName, equalTypes, withoutReceiver,
-    pack, isPack, returnedList, type PackType,
+    pack, isPack, returnedList, type PackType, type TypeParamType,
 } from "./typeModel"
 
 // ============================================================
@@ -259,6 +260,11 @@ export interface AnalyzeTypesOptions {
      *  such module: the import is reported and its names are `any`. Without
      *  this option every import is `any` — a single file cannot know better. */
     resolveModule?: (specifier: string) => ModuleExports | undefined
+    /** The type libraries that are modules (see `isModuleLibrary`), by each
+     *  name an `import` may give them — `"zod"` and `"@tilua-types/zod"` —
+     *  as their index in `libs`. What `resolveModule` finds for a name comes
+     *  first, as a project's `paths` do before a package. */
+    libraryModules?: ReadonlyMap<string, number>
     /** Emit assignability diagnostics (default: true). */
     diagnostics?: boolean
     /** Report each type name nothing declares: "Cannot find name 'Nope'".
@@ -347,6 +353,13 @@ interface AheadExports {
     readonly values: ReadonlyMap<string, () => Type | undefined>
     readonly types: ReadonlyMap<string, () => ExportedType | undefined>
     readonly default?: () => Type | undefined
+}
+
+/** The types a module exports under `name`: `z.ZodIssue` under `z`, each
+ *  with the rest of its name. */
+function typesUnder(exports: ModuleExports, name: string): [string, string][] {
+    const prefix = `${name}.`
+    return [...exports.types.keys()].flatMap(type => (type.startsWith(prefix) ? [[type, type.slice(prefix.length)] as [string, string]] : []))
 }
 
 /** One of a module's export tables. Once the module is checked it is the
@@ -448,6 +461,19 @@ function finalExports(
         if (value) setValue(as, value)
         const type = from.types.get(name)
         if (type) exportedTypes.set(as, type)
+        for (const [inner, rest] of typesUnder(from, name)) {
+            const found = from.types.get(inner)
+            if (found) exportedTypes.set(`${as}.${rest}`, found)
+        }
+    }
+    /** The module and name an import of this one gave `local`. */
+    const importOf = (local: string): { from: ModuleExports | undefined; name: string } | undefined => {
+        for (const s of program.body.statements) {
+            if (s.type !== "ImportStatement" || s.isTypeOnly) continue
+            const specifier = s.specifiers.find(x => x.local.name === local)
+            if (specifier) return { from: resolveModule?.(s.source.value), name: specifier.imported.name }
+        }
+        return undefined
     }
     const aliasGenerics = (name: string): GenericTypeParameter[] => {
         for (const s of program.body.statements) {
@@ -523,6 +549,14 @@ function finalExports(
                     if (id !== undefined && !stmt.typeOnly) setValue(s.exported.name, types.bindingType.get(id) ?? anyType)
                     const alias = types.aliases.get(s.local.name)
                     if (alias) exportedTypes.set(s.exported.name, { type: alias, ...exportedParams(aliasGenerics(s.local.name), types) })
+                    // An imported `z` takes its types, `z.ZodIssue`, along.
+                    const imported = stmt.typeOnly ? undefined : importOf(s.local.name)
+                    if (imported?.from) {
+                        for (const [inner, rest] of typesUnder(imported.from, imported.name)) {
+                            const found = imported.from.types.get(inner)
+                            if (found) exportedTypes.set(`${s.exported.name}.${rest}`, found)
+                        }
+                    }
                 }
             }
         } else if (stmt.type === "ExportAllStatement") {
@@ -1221,10 +1255,31 @@ class LazyMap<K, V = Type> extends Map<K, V> {
     private readonly pending = new Map<K, () => V>()
     /** The entries being resolved now, with the depth of each (`tracked`). */
     private readonly resolving = new Map<K, number>()
+    /** Entries deferred all at once (`deferAll`): every name `names` lists
+     *  that `resolver` has a resolution for, until the name is first used,
+     *  set, deferred or deleted (`taken`). Registering thousands of a
+     *  library's names one `defer` each cost every module a closure apiece. */
+    private fallback?: { names: () => Iterable<K>; resolver: (name: K) => (() => V) | undefined }
+    /** Only kept once `deferAll` was called: `bindingType` sets a name per
+     *  binding, and has no use for it. */
+    private readonly taken = new Set<K>()
 
     defer(name: K, resolve: () => V): void {
         super.delete(name)
+        if (this.fallback) this.taken.add(name)
         this.pending.set(name, resolve)
+    }
+
+    /** `defer` each of `names()` that `resolver` resolves — asked of a name
+     *  only when it is first looked at. */
+    deferAll(names: () => Iterable<K>, resolver: (name: K) => (() => V) | undefined): void {
+        this.fallback = { names, resolver }
+    }
+
+    /** The resolution `deferAll` holds for `name`, if it still applies. */
+    private fallbackFor(name: K): (() => V) | undefined {
+        if (!this.fallback || this.taken.has(name)) return undefined
+        return this.fallback.resolver(name)
     }
 
     override get(name: K): V | undefined {
@@ -1235,8 +1290,13 @@ class LazyMap<K, V = Type> extends Map<K, V> {
             meetCycle(running)
             return undefined
         }
-        const resolve = this.pending.get(name)
-        if (!resolve) return undefined
+        let pending = this.pending.get(name)
+        if (!pending) {
+            pending = this.fallbackFor(name)
+            if (!pending) return undefined
+            this.taken.add(name)
+        }
+        const resolve = pending
         this.pending.delete(name)
         const { value, depth } = tracked(depth => {
             this.resolving.set(name, depth)
@@ -1256,25 +1316,37 @@ class LazyMap<K, V = Type> extends Map<K, V> {
     }
 
     override has(name: K): boolean {
-        return super.has(name) || (this.pending?.has(name) ?? false)
+        return super.has(name) || (this.pending?.has(name) ?? false) || this.fallbackFor(name) !== undefined
     }
 
+    // `Map`'s constructor calls `set` before the fields exist, hence the `?.`.
     override set(name: K, type: V): this {
         this.pending?.delete(name)
+        if (this.fallback) this.taken.add(name)
         return super.set(name, type)
     }
 
     override delete(name: K): boolean {
         const deferred = this.pending?.delete(name) ?? false
-        return super.delete(name) || deferred
+        const fallen = this.fallbackFor(name) !== undefined
+        if (this.fallback) this.taken.add(name)
+        return super.delete(name) || deferred || fallen
     }
 
     override get size(): number {
-        return super.size + (this.pending?.size ?? 0)
+        return this.allKeys().size
+    }
+
+    private allKeys(): Set<K> {
+        const keys = new Set<K>([...super.keys(), ...(this.pending?.keys() ?? [])])
+        if (this.fallback) {
+            for (const name of this.fallback.names()) if (!keys.has(name) && this.fallbackFor(name)) keys.add(name)
+        }
+        return keys
     }
 
     override keys(): ReturnType<Map<K, V>["keys"]> {
-        return new Map([...super.keys(), ...(this.pending?.keys() ?? [])].map(k => [k, undefined as unknown as V] as const)).keys()
+        return this.allKeys().keys() as unknown as ReturnType<Map<K, V>["keys"]>
     }
 
     private resolvedEntries(): [K, V][] {
@@ -1296,6 +1368,266 @@ class LazyMap<K, V = Type> extends Map<K, V> {
     override [Symbol.iterator](): ReturnType<Map<K, V>[typeof Symbol.iterator]> {
         return this.entries()
     }
+}
+
+/** A map on top of a shared one it never changes: what is set here hides the
+ *  same key below, and iterates where that key stands below — as one map
+ *  would, had the entries below been set in it first. Nothing is deleted. */
+class LayeredMap<K, V> extends Map<K, V> {
+    constructor(private readonly below: ReadonlyMap<K, V>) {
+        super()
+    }
+
+    /** Set here, rather than only below. */
+    own(key: K): boolean {
+        return super.has(key)
+    }
+
+    /** The keys set here, in the order they were first set. */
+    ownKeys(): IterableIterator<K> {
+        return super.keys()
+    }
+
+    override get(key: K): V | undefined {
+        return super.has(key) ? super.get(key) : this.below.get(key)
+    }
+
+    override has(key: K): boolean {
+        return super.has(key) || this.below.has(key)
+    }
+
+    override delete(): boolean {
+        throw new Error("A layered map does not delete")
+    }
+
+    override get size(): number {
+        let size = this.below.size
+        for (const key of super.keys()) if (!this.below.has(key)) size++
+        return size
+    }
+
+    override *entries(): ReturnType<Map<K, V>["entries"]> {
+        for (const [key, value] of this.below) yield [key, super.has(key) ? super.get(key)! : value]
+        for (const entry of super.entries()) if (!this.below.has(entry[0])) yield entry
+    }
+
+    override *keys(): ReturnType<Map<K, V>["keys"]> {
+        for (const [key] of this.entries()) yield key
+    }
+
+    override *values(): ReturnType<Map<K, V>["values"]> {
+        for (const [, value] of this.entries()) yield value
+    }
+
+    override forEach(callback: (value: V, key: K, map: Map<K, V>) => void, thisArg?: unknown): void {
+        for (const [key, value] of this.entries()) callback.call(thisArg, value, key, this)
+    }
+
+    override [Symbol.iterator](): ReturnType<Map<K, V>[typeof Symbol.iterator]> {
+        return this.entries()
+    }
+}
+
+/** What the prelude and a file's definitions files say, before the file
+ *  itself says anything: the same for every file checked against them, so
+ *  worked out once and shared. A project's thousand files each registered
+ *  an engine's eight thousand types anew — most of what checking one cost
+ *  before its first statement, and a good part of what it kept. */
+interface LibraryLayer {
+    /** Every type name declared so far, as `registerAliasDefs` leaves them. */
+    readonly aliasDefs: ReadonlyMap<string, AliasDef>
+    /** Every `declare` of each name so far, in order. */
+    readonly declares: ReadonlyMap<string, readonly DeclareStatement[]>
+}
+
+const layerIndexes = new WeakMap<ReadonlyMap<string, AliasDef>, { order: ReadonlyMap<string, number>; eager: readonly string[] }>()
+
+/** Where each of a layer's type names stands in it, and those that are
+ *  neither a class nor a library's type — a `class` a definitions file
+ *  writes — which every file resolves as its own. */
+function layerIndex(layer: LibraryLayer): { order: ReadonlyMap<string, number>; eager: readonly string[] } {
+    // By its type names: a layer that adds only values shares those.
+    let index = layerIndexes.get(layer.aliasDefs)
+    if (!index) {
+        const order = new Map<string, number>()
+        const eager: string[] = []
+        for (const [name, def] of layer.aliasDefs) {
+            order.set(name, order.size)
+            if (!def.class && !def.library) eager.push(name)
+        }
+        index = { order, eager }
+        layerIndexes.set(layer.aliasDefs, index)
+    }
+    return index
+}
+
+/** Each layer made on top of another, by the definitions file it adds. */
+const layersAbove = new WeakMap<Program, WeakMap<LibraryLayer, LibraryLayer>>()
+let preludeLayer: LibraryLayer | undefined
+
+/** The layer `libs` make, in order, on top of the prelude's. */
+function libraryLayer(libs: readonly Program[]): LibraryLayer {
+    if (!preludeLayer) {
+        const aliasDefs = new Map<string, AliasDef>()
+        registerAliasDefsIn(aliasDefs, preludeProgram().body, true)
+        preludeLayer = { aliasDefs, declares: new Map() }
+    }
+    let layer = preludeLayer
+    for (const lib of libs) {
+        let above = layersAbove.get(lib)
+        if (!above) layersAbove.set(lib, above = new WeakMap())
+        let next = above.get(layer)
+        if (!next) {
+            next = layerAbove(layer, lib)
+            above.set(layer, next)
+        }
+        layer = next
+    }
+    return layer
+}
+
+function layerAbove(below: LibraryLayer, lib: Program): LibraryLayer {
+    const statements = lib.body.statements
+    // A file that only declares values — the `declare script: ...` a
+    // sourcemap gives each file — shares the type names below as they are.
+    let aliasDefs = below.aliasDefs
+    if (statements.some(namesType)) {
+        const defs = new Map(below.aliasDefs)
+        registerAliasDefsIn(defs, lib.body, true)
+        aliasDefs = defs
+    }
+    let declares = below.declares
+    if (statements.some(s => s.type === "DeclareStatement")) {
+        const more = new Map(below.declares)
+        for (const stmt of statements) {
+            if (stmt.type === "DeclareStatement") more.set(stmt.name, [...more.get(stmt.name) ?? [], stmt])
+        }
+        declares = more
+    }
+    return { aliasDefs, declares }
+}
+
+/** Does `stmt` give `registerAliasDefsIn` a type name? */
+function namesType(stmt: Statement): boolean {
+    if (stmt.type === "TypeAliasStatement" || stmt.type === "ExportTypeAliasStatement" || stmt.type === "DeclareClassStatement") return true
+    const declaration = stmt.type === "ExportStatement" || stmt.type === "ExportDefaultStatement" ? stmt.declaration : stmt
+    return declaration.type === "ClassDeclaration"
+}
+
+/** `layering` is on for the prelude and for definitions files: a second
+ *  library that declares an alias already declared *adds* to it, the way a
+ *  second `declare` of a table's name does. The file being
+ *  analysed is not a layer: its own alias replaces what the libraries
+ *  gave, which is how a project opts out of a set. */
+function registerAliasDefsIn(aliasDefs: Map<string, AliasDef>, block: Block, layering = false): void {
+    for (const stmt of block.statements) {
+        const alias = stmt.type === "TypeAliasStatement" ? stmt
+            : stmt.type === "ExportTypeAliasStatement" ? stmt.alias
+            : undefined
+        if (alias) {
+            // Two interfaces of one name are one interface, as in
+            // TypeScript: the members of both, a method written in each
+            // an overload.
+            const earlier = aliasDefs.get(alias.name.name)
+            const merging = alias.interface !== undefined && earlier?.interface === true
+            const previous = layering || merging ? earlier : undefined
+            const node = previous && !previous.class
+                ? ({
+                    type: "IntersectionTypeNode",
+                    types: [previous.node, alias.definition],
+                    line: alias.definition.line,
+                    column: alias.definition.column,
+                } as TypeNode)
+                : alias.definition
+            aliasDefs.set(alias.name.name, {
+                params: previous && !previous.class && previous.params.length ? previous.params : alias.generics,
+                node,
+                ...(alias.interface ? { interface: true } : {}),
+                ...(layering ? { library: true } : {}),
+            })
+        }
+        if (stmt.type === "DeclareClassStatement") {
+            aliasDefs.set(stmt.name.name, { params: stmt.generics, node: stmt.body, class: stmt })
+        }
+        // A class declares a type as well as a value: the name of the
+        // class is the type of its instances.
+        const declaration = stmt.type === "ExportStatement" || stmt.type === "ExportDefaultStatement"
+            ? stmt.declaration
+            : stmt
+        if (declaration.type === "ClassDeclaration") aliasDefs.set(declaration.name.name, runtimeClassDef(declaration))
+    }
+}
+
+/** A class's name as a type. `node` is a placeholder: `resolveDef` and
+ *  `instantiateAlias` both go to the declaration itself. */
+function runtimeClassDef(declaration: ClassDeclaration): AliasDef {
+    return {
+        params: declaration.typeParams,
+        node: {
+            type: "TableTypeNode", properties: [],
+            line: declaration.line, column: declaration.column,
+        } as unknown as TypeNode,
+        runtimeClass: declaration,
+    }
+}
+
+const declaredNamesOf = new WeakMap<Program, readonly string[]>()
+
+/** The names a file's top-level `declare`s give values, in order — looked
+ *  up for each definitions file by every module checked against it. */
+function declaredNames(program: Program): readonly string[] {
+    let names = declaredNamesOf.get(program)
+    if (!names) {
+        names = program.body.statements.flatMap(s => (s.type === "DeclareStatement" ? [s.name] : []))
+        declaredNamesOf.set(program, names)
+    }
+    return names
+}
+
+const metatablesOf = new WeakMap<Program, readonly DeclareMetatableStatement[]>()
+
+/** A file's top-level `declare metatable`s, in order. */
+function metatablesIn(program: Program): readonly DeclareMetatableStatement[] {
+    let found = metatablesOf.get(program)
+    if (!found) {
+        found = program.body.statements.filter((s): s is DeclareMetatableStatement => s.type === "DeclareMetatableStatement")
+        metatablesOf.set(program, found)
+    }
+    return found
+}
+
+const constrainedParams = new WeakMap<FunctionType, readonly TypeParamType[]>()
+
+/** The type parameters of `f` whose constraint names a type parameter, as
+ *  its parameters first mention each — what `brokenConstraints` checks. The
+ *  same for every call of `f`, and finding it walks every type the
+ *  parameters name, members and all: worked out once a function. */
+function constrainedParamsOf(f: FunctionType): readonly TypeParamType[] {
+    const known = constrainedParams.get(f)
+    if (known) return known
+    const found: TypeParamType[] = []
+    const names = new Set(f.typeParams ?? [])
+    const seen = new WeakSet<object>()
+    const walk = (value: unknown): void => {
+        if (!names.size || !value || typeof value !== "object" || seen.has(value)) return
+        seen.add(value)
+        if (value instanceof Map) {
+            value.forEach(walk)
+            return
+        }
+        const t = value as { kind?: unknown; name?: unknown; constraint?: Type; class?: unknown }
+        if (t.kind === "object" && t.class) return
+        if (t.kind === "typeParam" && typeof t.name === "string" && names.has(t.name)
+            && t.constraint && containsTypeParam(t.constraint)) {
+            names.delete(t.name)
+            found.push(value as TypeParamType)
+        }
+        for (const child of Object.values(value)) walk(child)
+    }
+    for (const p of f.params) walk(p.type)
+    if (f.varargs) walk(f.varargs)
+    constrainedParams.set(f, found)
+    return found
 }
 
 /** Every name a binding target introduces. */
@@ -1451,7 +1783,10 @@ class TypeAnalyzer {
      *  `typeParam` nodes in the body). */
     private readonly aliases = new LazyMap<string>()
     /** Uninstantiated alias definitions, for `Name<Args>` instantiation. */
-    private readonly aliasDefs = new Map<string, AliasDef>()
+    private aliasDefs = new LayeredMap<string, AliasDef>(new Map())
+    /** What the prelude and the libraries declare, `aliasDefs` below this
+     *  program's. */
+    private layer: LibraryLayer | undefined
     /** Put on every ref to one of `aliasDefs`, so a module that imports the
      *  type expands the ref here rather than by its name there. */
     private readonly origin: TypeOrigin = {
@@ -1474,7 +1809,7 @@ class TypeAnalyzer {
      *  definitions declare hundreds of globals, and a script uses a few. */
     private readonly libGlobalTypes = new LazyMap<string>()
     /** Each library `declare` of a name, in order, until it is resolved. */
-    private readonly libDeclares = new Map<string, DeclareStatement[]>()
+    private libDeclares: ReadonlyMap<string, readonly DeclareStatement[]> = new Map()
     /** Declaration node -> binding, built once so `bindingIdByName` is O(1)
      *  instead of a scan of every binding per declaration site. */
     private readonly bindingByDecl = new Map<object, BindingId>()
@@ -1544,18 +1879,30 @@ class TypeAnalyzer {
         // The language's own types, then definitions files, then this program
         // — so aliases resolve against the full set, and a later declaration
         // of a name wins over an earlier one.
-        this.registerAliasDefs(preludeProgram().body, true)
-        for (const lib of this.libs) this.registerAliasDefs(lib.body, true)
+        // The prelude's and the libraries' worked out once for them all
+        // (`libraryLayer`), this program's on top.
+        const layer = this.layer = libraryLayer(this.libs)
+        this.aliasDefs = new LayeredMap(layer.aliasDefs)
         this.registerAliasDefs(this.program.body)
         this.registerNestedClasses()
         this.registerNestedAliases()
-        for (const lib of this.libs) this.harvestDeclares(lib.body)
-        this.harvestMetatables(preludeProgram().body, { origin: "language" })
+        const libDeclares = this.libDeclares = layer.declares
+        this.libGlobalTypes.deferAll(
+            () => libDeclares.keys(),
+            name => (libDeclares.has(name) ? () => this.resolveLibDeclares(name) : undefined),
+        )
+        // What only module libraries declare is no global: it is imported.
+        const globalNames = new Set(this.libs.flatMap(lib => (isModuleLibrary(lib) ? [] : declaredNames(lib))))
+        for (const lib of this.libs) {
+            if (!isModuleLibrary(lib)) continue
+            for (const name of declaredNames(lib)) if (!globalNames.has(name)) this.importedOnly.add(name)
+        }
+        this.harvestMetatables(preludeProgram(), { origin: "language" })
         // The standard library is the language's; a library's index is its
         // place among the ones the caller gave.
-        if (!this.options.noLib) this.harvestMetatables(standardLibrary().body, { origin: "language" })
-        ;(this.options.libs ?? []).forEach((lib, i) => this.harvestMetatables(lib.body, { origin: "library", library: i }))
-        this.harvestMetatables(this.program.body, { origin: "program" })
+        if (!this.options.noLib) this.harvestMetatables(standardLibrary(), { origin: "language" })
+        ;(this.options.libs ?? []).forEach((lib, i) => this.harvestMetatables(lib, { origin: "library", library: i }))
+        this.harvestMetatables(this.program, { origin: "program" })
         this.indexDeclarations()
         // Imported type names must be known before any annotation resolves.
         // What they are is read when one is first used: until then no other
@@ -1565,14 +1912,14 @@ class TypeAnalyzer {
         // over a lib's declaration of the same name. Its type may name the
         // file's imports and aliases, so it is read when first used — and one
         // that needs a value's type (`declare r: typeof x`) later still.
-        this.harvestDeclares(this.program.body, true)
+        this.harvestDeclares(this.program.body)
 
         // Seed global binding types.
         for (const [name, id] of this.scopes.globalsByName) {
             if (this.deferredDeclares.has(name) && !this.options.globalTypes?.[name]) continue
             const given = this.options.globalTypes?.[name]
             if (given) this.bindingType.set(id, given)
-            else if (this.libGlobalTypes.has(name)) this.bindingType.defer(id, () => this.libGlobalTypes.get(name) ?? anyType)
+            else if (this.libGlobalTypes.has(name) && !this.importedOnly.has(name)) this.bindingType.defer(id, () => this.libGlobalTypes.get(name) ?? anyType)
             // What the script was started with, whatever it was.
             else if (LANGUAGE_GLOBALS.includes(name)) this.bindingType.set(id, arrayOf(declaredUnknownType))
             else this.bindingType.set(id, anyType)
@@ -1595,6 +1942,7 @@ class TypeAnalyzer {
             this.visitBlock(this.program.body, env)
             this.resolveDeferredDeclares()
             if (this.options.reportUnknownTypes) this.reportUnknownTypes()
+            if (this.emitDiagnostics) this.checkLibraryTypeNames()
         })
         return {
             typeOf: this.typeOf,
@@ -1707,6 +2055,7 @@ class TypeAnalyzer {
                         if (local === "default") setValue(s.exported.name, () => from.default)
                         else if (from.values.has(local)) setValue(s.exported.name, () => from.values.get(local))
                         if (from.types.has(local)) types.set(s.exported.name, () => from.types.get(local))
+                        for (const [inner, rest] of typesUnder(from, local)) types.set(`${s.exported.name}.${rest}`, () => from.types.get(inner))
                     }
                 } else {
                     for (const s of stmt.specifiers) {
@@ -1717,6 +2066,13 @@ class TypeAnalyzer {
                         else {
                             const imported = this.importedTypeName(local)
                             if (imported) types.set(s.exported.name, () => imported.from.types.get(imported.name))
+                        }
+                        // An imported `z` takes its types, `z.ZodIssue`, along.
+                        const source = stmt.typeOnly ? undefined : this.importedValueName(local)
+                        if (source) {
+                            for (const [inner, rest] of typesUnder(source.from, source.name)) {
+                                types.set(`${s.exported.name}.${rest}`, () => source.from.types.get(inner))
+                            }
                         }
                     }
                 }
@@ -1746,6 +2102,19 @@ class TypeAnalyzer {
             if (name === undefined) continue
             const from = this.moduleFor(stmt.source.value)
             return from?.types.has(name) ? { from, name } : undefined
+        }
+        return undefined
+    }
+
+    /** The module a value this module imports by name comes from, and its
+     *  name there. */
+    private importedValueName(local: string): { from: ModuleExports; name: string } | undefined {
+        for (const stmt of this.program.body.statements) {
+            if (stmt.type !== "ImportStatement" || stmt.isTypeOnly) continue
+            const name = stmt.specifiers.find(s => s.local.name === local)?.imported.name
+            if (name === undefined) continue
+            const from = this.moduleFor(stmt.source.value)
+            return from ? { from, name } : undefined
         }
         return undefined
     }
@@ -1791,14 +2160,123 @@ class TypeAnalyzer {
 
     moduleFor(specifier: string): ModuleExports | undefined {
         if (!this.resolvedModules.has(specifier)) {
-            this.resolvedModules.set(specifier, this.options.resolveModule?.(specifier))
+            this.resolvedModules.set(specifier, this.options.resolveModule?.(specifier) ?? this.libraryExports(specifier))
         }
         return this.resolvedModules.get(specifier)
     }
 
+    /** Can this file see other modules at all? Without a resolver or a
+     *  library to import, every import is `any`. */
+    private get resolving(): boolean {
+        return this.options.resolveModule !== undefined || (this.options.libraryModules?.size ?? 0) > 0
+    }
+
+    /** The module library `specifier` names, if it names one — and no module
+     *  of the project took the name first. */
+    private libraryOf(specifier: string): Program | undefined {
+        const index = this.options.libraryModules?.get(specifier)
+        const lib = index === undefined ? undefined : this.options.libs?.[index]
+        return lib && isModuleLibrary(lib) ? lib : undefined
+    }
+
+    /** The exports of each library imported here, for telling them from a
+     *  project module's. */
+    private readonly libraryExportTables = new WeakSet<ModuleExports>()
+
+    /** What a module library exports: its `export declare`s as values, its
+     *  `export type`s as types. Its types are this file's aliases already —
+     *  every library's are — under the names the library gave them. */
+    private libraryExports(specifier: string): ModuleExports | undefined {
+        const lib = this.libraryOf(specifier)
+        if (!lib) return undefined
+        const values = new Map<string, () => Type | undefined>()
+        for (const name of libraryExportedValues(lib)) {
+            values.set(name, () => {
+                this.prepare()
+                return this.inContext(() => this.silently(() => this.libGlobalTypes.get(name) ?? anyType))
+            })
+        }
+        const generics = new Map<string, readonly GenericTypeParameter[]>()
+        for (const statement of lib.body.statements) {
+            if (statement.type === "ExportTypeAliasStatement") generics.set(statement.alias.name.name, statement.alias.generics)
+        }
+        const types = new Map<string, () => ExportedType | undefined>()
+        for (const name of libraryExportedTypes(lib)) types.set(name, () => this.aheadType(name, generics.get(name) ?? []))
+        const exports: ModuleExports = {
+            values: new ExportTable<Type>(() => undefined, () => values),
+            types: new ExportTable<ExportedType>(() => undefined, () => types),
+        }
+        this.libraryExportTables.add(exports)
+        return exports
+    }
+
+    /** Every type name a module library has, by the specifier to import it
+     *  from: what a file names only after importing the library. */
+    private libraryTypeOwners(): ReadonlyMap<string, string> {
+        if (this.typeOwners) return this.typeOwners
+        const owners = new Map<string, string>()
+        const libs = this.options.libs ?? []
+        // The shortest name a library is imported by is the one to suggest.
+        const specifiers = new Map<number, string>()
+        for (const [specifier, index] of this.options.libraryModules ?? []) {
+            const known = specifiers.get(index)
+            if (known === undefined || specifier.length < known.length) specifiers.set(index, specifier)
+        }
+        libs.forEach((lib, index) => {
+            if (!isModuleLibrary(lib)) return
+            const specifier = specifiers.get(index)
+            if (specifier === undefined) return
+            for (const name of libraryTypeNames(lib)) owners.set(name, specifier)
+        })
+        return (this.typeOwners = owners)
+    }
+
+    private typeOwners: ReadonlyMap<string, string> | undefined
+
+    /** The values only module libraries declare: a global of that name is
+     *  none of theirs. */
+    private readonly importedOnly = new Set<string>()
+
+    /** The names a module library's values are imported by here under their
+     *  own names: `import { z } from "zod"` makes `z.ZodIssue` this file's. */
+    private readonly libraryNamesImported = new Set<string>()
+
+    /** A type of a module library named where nothing imports it: its name is
+     *  the library's, as its values are. */
+    private checkLibraryTypeNames(): void {
+        const owners = this.libraryTypeOwners()
+        if (!owners.size) return
+        const visit = (node: unknown): void => {
+            if (!node || typeof node !== "object") return
+            if (Array.isArray(node)) {
+                for (const item of node) visit(item)
+                return
+            }
+            const record = node as { type?: string }
+            if (record.type === "TypeReference") {
+                const reference = node as TypeReference
+                const name = reference.namespace !== undefined ? `${reference.namespace}.${reference.base}` : reference.base
+                const specifier = owners.get(name)
+                if (specifier !== undefined && !this.importedTypes.has(name) && this.aliasDefs.get(name)?.library === true) {
+                    const head = name.split(".")[0]
+                    if (!this.libraryNamesImported.has(head)) {
+                        this.diagnostics.push({
+                            node: reference,
+                            message: `Cannot find name '${name}' — import { ${head} } from "${specifier}"`,
+                        })
+                    }
+                }
+            }
+            for (const [key, child] of Object.entries(record)) {
+                if (key !== "line" && key !== "column") visit(child)
+            }
+        }
+        visit(this.program.body)
+    }
+
     /** `export ... from "./x"`: the module must exist, and so must each name. */
     private checkReexport(source: Expression & { value: string }, names: readonly Identifier[]): void {
-        if (!this.options.resolveModule || !this.emitDiagnostics) return
+        if (!this.resolving || !this.emitDiagnostics) return
         const exports = this.moduleFor(source.value)
         if (!exports) {
             this.diagnostics.push({ node: source, message: `Cannot find module '${source.value}'` })
@@ -1815,15 +2293,23 @@ class TypeAnalyzer {
     }
 
     private registerImportedTypes(): void {
-        if (!this.options.resolveModule) return
+        if (!this.resolving) return
         for (const stmt of this.program.body.statements) {
             if (stmt.type !== "ImportStatement") continue
             const exports = this.moduleFor(stmt.source.value)
             if (!exports) continue
+            const library = this.libraryExportTables.has(exports)
             // Which names are types is what the module says; what each is,
             // the module works out when it is first used here.
             const register = (local: string, imported: string): void => {
                 if (!exports.types.has(imported)) return
+                // A library's type under its own name is this file's alias
+                // already: every library's types are. So is one another
+                // module passed on from a library under the same name.
+                if (local === imported && (library || this.libraryTypeOwners().has(local))) {
+                    this.libraryNamesImported.add(local.split(".")[0])
+                    return
+                }
                 this.importedTypes.defer(local, () => exports.types.get(imported) ?? { type: anyType, params: [] })
                 // Listed with the aliases: to hover, completion and
                 // highlighting an imported type is a type like any other. A
@@ -1838,52 +2324,21 @@ class TypeAnalyzer {
             // `import Box from "./box"` where the default export is a class:
             // the name stands for the instance type too, as in TypeScript.
             if (stmt.defaultImport) register(stmt.defaultImport.name, "default")
-            for (const s of stmt.specifiers) register(s.local.name, s.imported.name)
+            for (const s of stmt.specifiers) {
+                register(s.local.name, s.imported.name)
+                // `z`'s types, `z.ZodIssue`, come with it, under the name it
+                // is imported by.
+                const prefix = `${s.imported.name}.`
+                for (const name of exports.types.keys()) {
+                    if (name.startsWith(prefix)) register(`${s.local.name}.${name.slice(prefix.length)}`, name)
+                }
+                if (library && s.local.name === s.imported.name) this.libraryNamesImported.add(s.local.name)
+            }
         }
     }
 
-    /** `layering` is on for the prelude and for definitions files: a second
-     *  library that declares an alias already declared *adds* to it, the way a
-     *  second `declare` of a table's name does. The file being
-     *  analysed is not a layer: its own alias replaces what the libraries
-     *  gave, which is how a project opts out of a set. */
-    private registerAliasDefs(block: Block, layering = false): void {
-        for (const stmt of block.statements) {
-            const alias = stmt.type === "TypeAliasStatement" ? stmt
-                : stmt.type === "ExportTypeAliasStatement" ? stmt.alias
-                : undefined
-            if (alias) {
-                // Two interfaces of one name are one interface, as in
-                // TypeScript: the members of both, a method written in each
-                // an overload.
-                const earlier = this.aliasDefs.get(alias.name.name)
-                const merging = alias.interface !== undefined && earlier?.interface === true
-                const previous = layering || merging ? earlier : undefined
-                const node = previous && !previous.class
-                    ? ({
-                        type: "IntersectionTypeNode",
-                        types: [previous.node, alias.definition],
-                        line: alias.definition.line,
-                        column: alias.definition.column,
-                    } as TypeNode)
-                    : alias.definition
-                this.aliasDefs.set(alias.name.name, {
-                    params: previous && !previous.class && previous.params.length ? previous.params : alias.generics,
-                    node,
-                    ...(alias.interface ? { interface: true } : {}),
-                    ...(layering ? { library: true } : {}),
-                })
-            }
-            if (stmt.type === "DeclareClassStatement") {
-                this.aliasDefs.set(stmt.name.name, { params: stmt.generics, node: stmt.body, class: stmt })
-            }
-            // A class declares a type as well as a value: the name of the
-            // class is the type of its instances.
-            const declaration = stmt.type === "ExportStatement" || stmt.type === "ExportDefaultStatement"
-                ? stmt.declaration
-                : stmt
-            if (declaration.type === "ClassDeclaration") this.registerClass(declaration)
-        }
+    private registerAliasDefs(block: Block): void {
+        registerAliasDefsIn(this.aliasDefs, block)
     }
 
     /** A class written inside a function or a block names a type too — its
@@ -1896,7 +2351,7 @@ class TypeAnalyzer {
             if (record.type !== "ClassDeclaration") return
             const declaration = node as unknown as ClassDeclaration
             if (this.aliasDefs.has(declaration.name.name)) return
-            this.registerClass(declaration)
+            this.aliasDefs.set(declaration.name.name, runtimeClassDef(declaration))
         })
     }
 
@@ -1914,19 +2369,6 @@ class TypeAnalyzer {
                     : undefined
             if (!alias || this.aliasDefs.has(alias.name.name)) return
             this.aliasDefs.set(alias.name.name, { params: alias.generics, node: alias.definition })
-        })
-    }
-
-    /** A class's name as a type. `node` is a placeholder: `resolveDef` and
-     *  `instantiateAlias` both go to the declaration itself. */
-    private registerClass(declaration: ClassDeclaration): void {
-        this.aliasDefs.set(declaration.name.name, {
-            params: declaration.typeParams,
-            node: {
-                type: "TableTypeNode", properties: [],
-                line: declaration.line, column: declaration.column,
-            } as unknown as TypeNode,
-            runtimeClass: declaration,
         })
     }
 
@@ -3000,18 +3442,10 @@ class TypeAnalyzer {
         )
     }
 
-    private harvestDeclares(block: Block, own = false): void {
+    /** The program's own `declare`s; the libraries' are `libraryLayer`'s. */
+    private harvestDeclares(block: Block): void {
         for (const stmt of block.statements) {
             if (stmt.type !== "DeclareStatement") continue
-            if (!own) {
-                const declares = this.libDeclares.get(stmt.name)
-                if (declares) declares.push(stmt)
-                else {
-                    this.libDeclares.set(stmt.name, [stmt])
-                    this.libGlobalTypes.defer(stmt.name, () => this.resolveLibDeclares(stmt.name))
-                }
-                continue
-            }
             if (containsTypeQuery(stmt.valueType) ||
                 referencedTypeNames(stmt.valueType).some(name => this.dependsOnTypeQuery(name))) {
                 this.deferredDeclares.set(stmt.name, stmt)
@@ -3063,9 +3497,23 @@ class TypeAnalyzer {
     private resolveAllAliases(): void {
         // Public `aliases` map — each resolved once, generic params kept as
         // `typeParam` nodes in the body.
-        for (const [name, def] of this.aliasDefs) {
-            // A library class becomes a type only once something names it: an
-            // engine's definitions declare thousands, a script uses a few.
+        //
+        // A library's class or type, where this program does not declare the
+        // name again, resolves when first named — every one deferred at once
+        // rather than a closure apiece: an engine's definitions declare
+        // thousands, a script uses a few.
+        this.aliases.deferAll(() => this.aliasDefs.keys(), name => {
+            if (this.aliasDefs.own(name)) return undefined
+            const def = this.aliasDefs.get(name)
+            if (def?.class) {
+                const cls = def.class
+                return () => this.classType(cls)
+            }
+            if (def?.library) return () => this.withTypeParams(def.params, () => this.resolveDef(def))
+            return undefined
+        })
+        for (const [name, def] of this.aliasDefsToResolve()) {
+            // A library class becomes a type only once something names it.
             if (def.class && !this.program.body.statements.includes(def.class)) {
                 const cls = def.class
                 this.aliases.defer(name, () => this.classType(cls))
@@ -3281,13 +3729,32 @@ class TypeAnalyzer {
     }
 
     private resolveDeferredAliases(): Map<string, Type> {
-        for (const [name, def] of this.aliasDefs) {
+        // A library's class or type is deferred (`resolveAllAliases`), so
+        // already in `aliases`.
+        for (const [name, def] of this.aliasDefsToResolve()) {
             if (this.aliases.has(name)) continue
             this.withTypeParams(def.params, () => {
                 this.aliases.set(name, this.resolveDef(def))
             })
         }
         return this.aliases
+    }
+
+    /** The type names `resolveAllAliases` resolves itself: all but a
+     *  library's class or type this program does not declare again — in the
+     *  order `aliasDefs` holds them, without going through its thousands. */
+    private aliasDefsToResolve(): [string, AliasDef][] {
+        const layer = this.layer
+        if (!layer) return [...this.aliasDefs]
+        const { order, eager } = layerIndex(layer)
+        const below = eager.filter(name => !this.aliasDefs.own(name))
+        const above: string[] = []
+        for (const name of this.aliasDefs.ownKeys()) {
+            if (order.has(name)) below.push(name)
+            else above.push(name)
+        }
+        below.sort((a, b) => order.get(a)! - order.get(b)!)
+        return [...below, ...above].map(name => [name, this.aliasDefs.get(name)!])
     }
 
     private withTypeParams<T>(params: readonly GenericTypeParameter[], fn: () => T): T {
@@ -4621,6 +5088,7 @@ class TypeAnalyzer {
             }
 
             case "ReturnStatement": {
+                if (stmt.assignment) this.visitStatement(stmt.assignment, env)
                 const declared = this.declaredReturns[this.declaredReturns.length - 1]
                 // The declared type says what belongs here: a callback takes
                 // its parameters from it, a literal keeps what it admits, and
@@ -4689,7 +5157,7 @@ class TypeAnalyzer {
 
             case "ImportStatement": {
                 // Without a resolver a file cannot see other modules: `any`.
-                const resolving = this.options.resolveModule !== undefined
+                const resolving = this.resolving
                 const exports = resolving ? this.moduleFor(stmt.source.value) : undefined
                 const specifier = stmt.source.value
                 const report = (node: Expression, message: string): void => {
@@ -4697,6 +5165,11 @@ class TypeAnalyzer {
                 }
                 if (resolving && !exports) report(stmt.source, `Cannot find module '${specifier}'`)
                 const usable = exports
+                // A library has no module to hand over whole: what it exports
+                // is had by name.
+                if (exports && this.libraryExportTables.has(exports) && stmt.namespaceImport) {
+                    report(stmt.namespaceImport, `A library's exports are imported by name: import { ${[...exports.values.keys()].join(", ")} } from "${specifier}"`)
+                }
 
                 if (stmt.namespaceImport) {
                     // The module's exports as one read-only object.
@@ -5239,6 +5712,9 @@ class TypeAnalyzer {
      *  the list's places, and `return f()` of a function returning several
      *  all of them. A bare `return`, nothing (`BARE_RETURN`). */
     private returnedBy(stmt: ReturnStatement, env: FlowEnv): Type {
+        // `return a = 1`: what the target holds once assigned, which the
+        // statement's visit has narrowed it to.
+        if (stmt.assignment) return this.infer(stmt.assignment.target as Expression, env)
         const argument = stmt.argument
         if (!argument) return BARE_RETURN
         if (argument.type !== "SpreadElement") {
@@ -5864,11 +6340,12 @@ class TypeAnalyzer {
         const params = this.boundParams(f)
         let inferred: Map<string, Type> | undefined
         return f.params.every((p, i) => {
-            // Only `?` (or a default) makes an argument omissible. A parameter
-            // typed `T | nil` still has to be passed something — `nil`, if
-            // that is what you mean — exactly as in TypeScript.
+            // Only `?` (or a default), or a type that takes `void`, makes an
+            // argument omissible. A parameter typed `T | nil` still has to be
+            // passed something — `nil`, if that is what you mean — exactly as
+            // in TypeScript.
             const arg = at(i)
-            if (arg === undefined) return p.optional === true
+            if (arg === undefined) return this.omissible(p)
             // A callback whose parameters wait on the call's type arguments
             // takes what they turn out to be, not the most they could be —
             // which, its parameters read the other way round, it would have
@@ -6085,31 +6562,14 @@ class TypeAnalyzer {
      *  `"a"`. */
     private brokenConstraints(f: FunctionType, subst: Map<string, Type>): Map<string, Type> {
         const broken = new Map<string, Type>()
-        const names = new Set(f.typeParams ?? [])
-        const seen = new WeakSet<object>()
-        const walk = (value: unknown): void => {
-            if (!value || typeof value !== "object" || seen.has(value)) return
-            seen.add(value)
-            if (value instanceof Map) {
-                value.forEach(walk)
-                return
+        for (const t of constrainedParamsOf(f)) {
+            const arg = subst.get(t.name)
+            const bound = this.reduceType(substitute(t.constraint!, subst))
+            if (arg && !containsTypeParam(arg) && !containsTypeParam(bound)
+                && bound.kind !== "any" && bound.kind !== "unknown" && !isAssignable(arg, bound)) {
+                broken.set(t.name, bound)
             }
-            const t = value as { kind?: unknown; name?: unknown; constraint?: Type; class?: unknown }
-            if (t.kind === "object" && t.class) return
-            if (t.kind === "typeParam" && typeof t.name === "string" && names.has(t.name)
-                && t.constraint && containsTypeParam(t.constraint)) {
-                names.delete(t.name)
-                const arg = subst.get(t.name)
-                const bound = this.reduceType(substitute(t.constraint, subst))
-                if (arg && !containsTypeParam(arg) && !containsTypeParam(bound)
-                    && bound.kind !== "any" && bound.kind !== "unknown" && !isAssignable(arg, bound)) {
-                    broken.set(t.name, bound)
-                }
-            }
-            for (const child of Object.values(value)) walk(child)
         }
-        for (const p of f.params) walk(p.type)
-        if (f.varargs) walk(f.varargs)
         return broken
     }
 
@@ -6138,7 +6598,7 @@ class TypeAnalyzer {
             }
             if (min === Infinity) min = 0
             let required = 0
-            for (let i = 0; i < f.params.length; i++) if (!f.params[i].optional) required = i + 1
+            for (let i = 0; i < f.params.length; i++) if (!this.omissible(f.params[i])) required = i + 1
             const low = Math.max(required, f.params.length + min) - self
             const high = max === undefined ? undefined : f.params.length + max - self
             const need = high === undefined ? `at least ${low}` : low === high ? `${low}` : `${low}-${high}`
@@ -6267,8 +6727,20 @@ class TypeAnalyzer {
      *  (`undefined` when it is variadic). */
     private arityOf(f: FunctionType): { min: number; max: number | undefined } {
         let min = 0
-        for (let i = 0; i < f.params.length; i++) if (!f.params[i].optional) min = i + 1
+        for (let i = 0; i < f.params.length; i++) if (!this.omissible(f.params[i])) min = i + 1
         return { min, max: f.varargs ? undefined : f.params.length }
+    }
+
+    /** A parameter a call may leave out, as long as every one after it may
+     *  too: one marked `?` (or given a default), or one whose type takes
+     *  `void` — TypeScript's rule, which lets `Signal<void>` declare
+     *  `Fire(value: T)` and still be fired with nothing: `Fire()`. A type
+     *  parameter not yet known does not count, since it need not be `void`. */
+    private omissible(p: { readonly type: Type; readonly optional?: boolean }): boolean {
+        if (p.optional) return true
+        const t = this.expand(p.type)
+        const isVoid = (m: Type) => m.kind === "primitive" && m.name === "void"
+        return isVoid(t) || (t.kind === "union" && t.types.some(m => isVoid(this.expand(m))))
     }
 
     /** Report a call that passes too few or too many arguments. Only fires
@@ -7298,10 +7770,8 @@ class TypeAnalyzer {
     // Metatables
     // --------------------------------------------------------
 
-    private harvestMetatables(block: Block, source: MethodSource): void {
-        for (const stmt of block.statements) {
-            if (stmt.type === "DeclareMetatableStatement") this.metatables.push({ node: stmt, source })
-        }
+    private harvestMetatables(program: Program, source: MethodSource): void {
+        for (const node of metatablesIn(program)) this.metatables.push({ node, source })
     }
 
     private resolvedMetatable(entry: MetatableEntry): { target: Type; metatable: Type } {
@@ -8113,10 +8583,16 @@ class TypeAnalyzer {
                     return anyType
                 }
                 // Without a resolver a file cannot see other modules: `any`.
-                if (!this.options.resolveModule) return anyType
+                if (!this.resolving) return anyType
                 const exports = this.moduleFor(source.value)
                 if (!exports) {
                     if (this.emitDiagnostics) this.diagnostics.push({ node: source, message: `Cannot find module '${source.value}'` })
+                    return anyType
+                }
+                if (this.libraryExportTables.has(exports)) {
+                    if (this.emitDiagnostics) {
+                        this.diagnostics.push({ node: source, message: `A library is not loaded with import(): import { ... } from "${source.value}"` })
+                    }
                     return anyType
                 }
                 const members: [string, ObjectProperty][] = [...exports.values]
@@ -11405,7 +11881,7 @@ class TypeAnalyzer {
     /** What the name `id` an import introduces holds, as the module it
      *  comes from has it — the way the walk reaching the import gives it. */
     private importedValue(statement: ImportStatement, id: BindingId): Type {
-        const exports = this.options.resolveModule ? this.moduleFor(statement.source.value) : undefined
+        const exports = this.resolving ? this.moduleFor(statement.source.value) : undefined
         if (!exports) return anyType
         const is = (name: Identifier | undefined): boolean => name !== undefined && this.bindingIdByName(name.name, name) === id
         if (is(statement.namespaceImport)) {
@@ -11828,10 +12304,9 @@ function shareableClasses(libs: readonly Program[], program: Program): SharedCla
     const typed = libs.filter(lib => namesDeclaredIn(lib).size)
     if (!typed.length) return undefined
     const mine = namesDeclaredIn(program)
-    if (mine.size) {
-        for (const lib of typed) {
-            for (const name of namesDeclaredIn(lib)) if (mine.has(name)) return undefined
-        }
+    // A file names a few types, a library thousands: looked up that way round.
+    for (const name of mine) {
+        for (const lib of typed) if (namesDeclaredIn(lib).has(name)) return undefined
     }
     const last = typed[typed.length - 1]
     const stores = sharedClassesByLib.get(last) ?? []

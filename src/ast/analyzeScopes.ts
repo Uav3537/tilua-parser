@@ -108,6 +108,10 @@ export interface AnalyzeScopesOptions {
      *  when `builtinGlobals` lists everything the file's type libraries
      *  declare beyond the standard library, so it is off unless asked for. */
     reportUndeclared?: boolean
+    /** The values the project's module libraries export, each with the name
+     *  to import it from (`z` → `"zod"`): reported undeclared, a name says
+     *  where to get it. */
+    libraryExports?: ReadonlyMap<string, string>
 }
 
 // --------------------------------------------------------
@@ -302,7 +306,11 @@ class Analyzer {
         for (const binding of this.bindings.values()) {
             if (!isUnassignedGlobal(binding) || declared.has(binding.name)) continue
             for (const reference of binding.references) {
-                found.push({ node: reference, message: `Cannot find name '${binding.name}'`, kind: "undeclared" })
+                const from = this.options.libraryExports?.get(binding.name)
+                const message = from === undefined
+                    ? `Cannot find name '${binding.name}'`
+                    : `Cannot find name '${binding.name}' — import { ${binding.name} } from "${from}"`
+                found.push({ node: reference, message, kind: "undeclared" })
             }
         }
         found.sort((a, b) => a.node.line.start - b.node.line.start || a.node.column.start - b.node.column.start)
@@ -664,6 +672,7 @@ class Analyzer {
             }
 
             case "ReturnStatement":
+                if (stmt.assignment) this.visitStatement(stmt.assignment, scope)
                 if (stmt.argument) this.visitExpression(stmt.argument, scope)
                 return
 

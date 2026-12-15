@@ -108,7 +108,23 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
   own definitions. A type library's own type-library dependencies load first;
   one that is not installed is an error. `"lua"` — `@tilua-types/lua`, where
   the standard library used to be — loads nothing: it is already there, and
-  a library that still depends on it does not bring it in twice.
+  a library that still depends on it does not bring it in twice. A *module
+  library* (below) is not listed here: naming one is an error that says to
+  import it, and `"@tilua-types/*"` passes over it.
+- **Module libraries** — a library whose definitions file exports
+  (`export declare z: ...`, `export type z.ZodIssue = ...`) declares nothing
+  global. A file imports what it exports by the package's name, short or
+  full — `import { z } from "zod"` or `from "@tilua-types/zod"` — and a
+  type named under an exported value comes with it: `z.ZodIssue`, or
+  `s.ZodIssue` after `import { z as s }`. A module of the project that the
+  name resolves to (through `paths`) comes first. `resolveTypeLibraries`
+  loads the module libraries the project's package.json depends on, and
+  those its files import (its third argument, the names they import that
+  are no file of the project). There is no default or `import * as` of one,
+  and no `import()`: nothing is loaded at runtime, and what a file imports
+  is what the library's lowering says (`importCall`, `importValue`).
+  Re-exported (`export { z } from "zod"`, or `export { z }` of an import),
+  its types go along.
 - **`treeShaking`** — the compiler's: `true` leaves out of a bundle what the
   entry never reaches. The parser only checks it.
 - **`lineMap`** — the compiler's: `false` leaves out of a bundle the map that
@@ -117,8 +133,8 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
 - **`indent`** / **`minify`** — the compiler's: how the output is laid out.
   `indent` is `"\t"` or a number of spaces a block level; `minify: true`
   writes it on one line, without the line map. The parser only checks them.
-- **A library's options** — any other key is an option a type library in
-  `types` declares (see below), such as `@tilua-types/luau`'s
+- **A library's options** — any other key is an option a loaded type library
+  declares (see below), such as `@tilua-types/luau`'s
   `typedExports`. `resolveTypeLibraries` checks them against what the loaded
   libraries declare; a key none declares is an unknown option.
 - **`noLib`** — `true` leaves the standard library out, as TypeScript's
@@ -288,6 +304,13 @@ dashes touch the name (or the `]`) before them and nothing but the end of the
 line, a `;`, a `}` or a comment follows; `n-- note` is still `n` and a
 comment. `++n` is reported, with the spelling tilua uses.
 
+**`return a = 1`** — the one place an assignment is written as a value: it
+is made, and what its target then holds is returned, so `return
+this.count += 1` hands back the new count. The target is read again to be
+returned, so it has to be a name, or a member or index of one with a name or
+literal key — `return t[next()] = v` is reported, as it would call `next`
+twice; assign first, then return.
+
 **Functions** — `function name() { ... }` declares `name` in the enclosing
 scope; like a TypeScript function declaration it cannot be reassigned.
 `const` and `let` do not apply to functions. `function T.name()` and
@@ -450,7 +473,12 @@ code of what it names. An answer's `prepend` lists Luau expressions to pass
 ahead of the written arguments. `globalCall` answers for a call to a global,
 such as `print(x)`, and `globalValue` for a global read as a value, such as
 `local p = print`. A local with the same name belongs to the author, and no
-hook is asked about it. A runtime can read `__LINES__`, the bundle's line map
+hook is asked about it. A module library answers instead for what a file
+imports from it: `importCall` for a call (`z.string()`), `importValue` for a
+value read (`z`, and what `export { z } from "zod"` exports) — each told the
+name the library exports it under, whatever the file renamed it to, and the
+`module` it was imported by. Only that library is asked, and a value it says
+nothing of does not build. A runtime can read `__LINES__`, the bundle's line map
 (`nil` outside a bundle), to turn a line Luau reports back into a place in the
 project. One that answers with a new array wraps it in `__ARRAY__(...)`, which
 writes it down as an array for `typeof`. The compiler's own lowering of the
@@ -591,7 +619,10 @@ name: T | nil   -- must be written, but may be nil
 ```
 
 Omitting an argument requires `?` (or a default), as in TypeScript — a
-parameter typed `T | nil` still has to be passed something.
+parameter typed `T | nil` still has to be passed something. The one other
+way, also TypeScript's: a trailing parameter whose type takes `void` may be
+left out, so `Fire: (self: Signal<T>, value: T) => nil` on a `Signal<void>`
+is called `Fire()`.
 
 **Optional chaining** — `a?.b`, `a?.[k]`, `a?.(x)` and `a?:m(x)` are nil when
 `a` is, and then nothing further along the chain runs, arguments and the key

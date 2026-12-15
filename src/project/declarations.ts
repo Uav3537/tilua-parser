@@ -33,6 +33,7 @@ import type { Program } from "../ast/nodes"
 import { analyzeScopes } from "../ast/analyzeScopes"
 import { analyzeTypes } from "../ast/analyzeTypes"
 import { markShownAsBase } from "../ast/typeModel"
+import { libraryGlobals } from "../ast/libraryModules"
 import { keyPosition, outputPathOf, type ConfigProblem, type TiluaConfig } from "./config"
 import type { DeclarationsModule, TypeLibraries } from "./libraries"
 import { nodeHost, type ProjectHost } from "./host"
@@ -87,9 +88,17 @@ export interface LibraryDeclarations {
 
 const NONE: LibraryDeclarations = { programs: [], fileDeclarations: () => [], problems: [] }
 
-/** Parsed sources, by text: a project's declarations are parsed again only
- *  when they change. */
+/** Parsed sources, by text, least recently used first: a project's
+ *  declarations are parsed again only when they change. */
 const parsed = new Map<string, { program?: Program; problem?: string }>()
+/** The length of every key in `parsed`, together. */
+let parsedLength = 0
+/** How much source `parsed` keeps besides the latest. A tree's declarations
+ *  run to megabytes of text and parse to many times that, and a tree synced
+ *  from Studio is a new text at each change: kept by count, a few dozen of
+ *  them took the language server past its memory. A file's own declarations
+ *  are a line each, and stay. */
+const PARSED_BUDGET = 1_000_000
 /** The libraries' classes, for the last set of libraries asked about. */
 let classCache: { libs: readonly Program[]; classes: ReadonlySet<string>; membersOf: (name: string) => ReadonlySet<string> } | undefined
 
@@ -109,7 +118,7 @@ export function libraryDeclarations(
     const programs: Program[] = []
     const perFile: NonNullable<DeclarationsAnswer["fileSource"]>[] = []
     const known = librariesKnown(libs, config.noLib)
-    const globals = new Set(libs.flatMap(lib => lib.body.statements.flatMap(s => (s.type === "DeclareStatement" ? [s.name] : []))))
+    const globals = new Set(libraryGlobals(libs))
     for (const module of libraries.declarations) {
         const plugin = loadPlugin(module, problems, config)
         if (!plugin?.project) continue
@@ -159,7 +168,11 @@ export function libraryDeclarations(
 function parseDeclarations(source: string, shownAsBase?: readonly string[]): { program?: Program; problem?: string } {
     const key = shownAsBase?.length ? `${shownAsBase.join(",")}\n${source}` : source
     let entry = parsed.get(key)
-    if (!entry) {
+    if (entry) {
+        // Most recently used last.
+        parsed.delete(key)
+        parsed.set(key, entry)
+    } else {
         try {
             const program = parse(source)
             if (shownAsBase?.length) {
@@ -174,20 +187,29 @@ function parseDeclarations(source: string, shownAsBase?: readonly string[]): { p
         } catch (error) {
             entry = { problem: (error as Error).message }
         }
-        // Only the latest few: a tree being edited is a new text each time.
-        if (parsed.size > 64) parsed.delete(parsed.keys().next().value!)
         parsed.set(key, entry)
+        parsedLength += key.length
+        for (const [old] of parsed) {
+            if (old === key || parsedLength - key.length <= PARSED_BUDGET) break
+            parsed.delete(old)
+            parsedLength -= old.length
+        }
     }
     return entry
 }
 
 function librariesKnown(libs: readonly Program[], noLib: boolean): NonNullable<typeof classCache> {
-    if (classCache && classCache.libs.length === libs.length && classCache.libs.every((lib, i) => lib === libs[i])) return classCache
+    if (classCache && sameLibraries(classCache.libs, libs)) return classCache
+    // A copy, and no function made here sees `libs` itself: a caller may add
+    // to that array afterwards — the language server adds these very
+    // declarations — and `membersOf` would then keep the first project's
+    // declarations, a whole instance tree, for as long as the process ran.
+    const own = [...libs]
     const empty = parse("")
-    const aliases = analyzeTypes(empty, analyzeScopes(empty, { noLib }), { libs, noLib, diagnostics: false }).aliases
+    const aliases = analyzeTypes(empty, analyzeScopes(empty, { noLib }), { libs: own, noLib, diagnostics: false }).aliases
     const members = new Map<string, ReadonlySet<string>>()
     classCache = {
-        libs: [...libs],
+        libs: own,
         classes: new Set(aliases.keys()),
         membersOf: name => {
             let found = members.get(name)
@@ -200,6 +222,10 @@ function librariesKnown(libs: readonly Program[], noLib: boolean): NonNullable<t
         },
     }
     return classCache
+}
+
+function sameLibraries(a: readonly Program[], b: readonly Program[]): boolean {
+    return a.length === b.length && a.every((lib, i) => lib === b[i])
 }
 
 /** Each module, loaded once a process — or why it could not be. */

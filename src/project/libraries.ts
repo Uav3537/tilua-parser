@@ -42,11 +42,20 @@
  *
  * A library may also name `"declarations": "declarations.mjs"`: a module that
  * makes declarations from the project itself (see `declarations.ts`).
+ *
+ * A library whose definitions file exports (`export declare z: ...`) is a
+ * module: nothing it declares is global, and a file imports what it exports —
+ * `import { z } from "zod"`, or by the package's full name. It is not listed
+ * in `types`. It is loaded when the project depends on it (its package.json's
+ * dependencies) or a file imports it (`imports`), and its dependencies with
+ * it, as any library's are.
  */
 import { dirname, join, resolve } from "node:path"
 import type { ConfigProblem, TiluaConfig } from "./config"
 import { CONFIG_OPTIONS, keyPosition } from "./config"
 import { nodeHost, type ProjectHost } from "./host"
+import type { Program } from "../ast/nodes"
+import { libraryExportedValues } from "../ast/libraryModules"
 
 export interface TypeLibraries {
     /** Definitions files, dependencies before what depends on them. */
@@ -58,7 +67,21 @@ export interface TypeLibraries {
     readonly declarations: readonly DeclarationsModule[]
     /** The options the libraries declare, in the order they were loaded. */
     readonly options: readonly LibraryOption[]
+    /** The libraries that are modules, which a file imports. */
+    readonly modules: readonly LibraryModule[]
     readonly problems: readonly ConfigProblem[]
+}
+
+/** A type library that is a module: nothing of it is global, and a file
+ *  has what it exports by importing it. */
+export interface LibraryModule {
+    /** The package's name: `@tilua-types/zod`. */
+    readonly name: string
+    /** Each name an import may give it, the package's own first:
+     *  `["@tilua-types/zod", "zod"]`. */
+    readonly specifiers: readonly string[]
+    /** Its definitions file, as its index in `files`. */
+    readonly library: number
 }
 
 /** What a library's option may hold. */
@@ -116,12 +139,24 @@ export interface LoweringModule {
     /** The package's own options, as this config has them — the default for
      *  one it does not set. */
     readonly options: Readonly<Record<string, boolean | number | string | null | undefined>>
+    /** The package's name when it is a module library (`LibraryModule`):
+     *  its lowering is needed only where a file imports it. */
+    readonly module?: string
 }
 
-export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = nodeHost): TypeLibraries {
+/** Where a library was reached from. */
+type Reached = "types" | "dependency" | "import"
+
+/**
+ * The libraries `config` loads: those its `types` names, and the module
+ * libraries the project depends on — or imports: `imports` are the names the
+ * project's files import that are no file of its own (`"zod"`).
+ */
+export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = nodeHost, imports: Iterable<string> = []): TypeLibraries {
     const files: string[] = []
     const lowerings: (Omit<LoweringModule, "options"> & { directory: string })[] = []
     const declarationModules: (Omit<DeclarationsModule, "options"> & { directory: string })[] = []
+    const modules: { name: string; file: string }[] = []
     const problems: ConfigProblem[] = []
     const loaded = new Set<string>()
     /** The packages seen, by folder: each is loaded once, however many list it. */
@@ -139,19 +174,30 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
     }
 
     /** A package folder: its dependencies' definitions, then its own. */
-    const addPackage = (directory: string, entryFile: string): void => {
+    const addPackage = (directory: string, entryFile: string, reached: Reached, entry?: string): void => {
         const key = pathKey(directory)
         if (visited.has(key)) return
         visited.add(key)
         // However it was reached — by name, by `@tilua-types/*`, by a path.
         const name = readJson(join(directory, "package.json"), host)?.name
         if (typeof name === "string" && builtIn(name)) return
+        const module = isModuleFile(entryFile, host)
+        if (module && reached === "types") {
+            const shown = typeof name === "string" ? shortName(name) : entry ?? directory
+            problems.push({
+                file: config.path,
+                message: `'${entry ?? shown}' is a module library: import it where it is used — import { ... } from "${shown}" — rather than list it in 'types'`,
+                ...(entry !== undefined ? entryPosition(config, entry) : {}),
+            })
+        }
         for (const dependency of dependencyNames(directory, host)) {
             if (builtIn(dependency)) continue
             const found = findPackage(dependency, directory, host)
-            if (found) addPackage(found.directory, found.file)
+            if (found) addPackage(found.directory, found.file, "dependency")
         }
         addFile(entryFile)
+        const moduleName = module ? (typeof name === "string" ? name : directory) : undefined
+        if (moduleName !== undefined) modules.push({ name: moduleName, file: entryFile })
         const own = packageOptions(directory, host, problems, config)
         for (const option of own) {
             const before = declared.get(option.name)
@@ -165,7 +211,7 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
         ownOptions.set(key, own.map(o => o.name))
         const lowering = loweringModule(directory, host, problems, config)
         const library = files.findIndex(file => pathKey(file) === pathKey(entryFile))
-        if (lowering) lowerings.push({ ...lowering, library, directory: key })
+        if (lowering) lowerings.push({ ...lowering, library, directory: key, ...(moduleName !== undefined && { module: moduleName }) })
         const declarations = packageModule(directory, "declarations", host, problems, config)
         if (declarations) declarationModules.push({ ...declarations, directory: key })
     }
@@ -183,7 +229,7 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
                 continue
             }
             const file = packageEntry(target, host)
-            if (file) addPackage(target, file)
+            if (file) addPackage(target, file, "types", entry)
             else problems.push({ file: config.path, message: `'${entry}' has no ${ENTRY_FILE} (or 'tilua.types' in its package.json)`, ...entryPosition(config, entry) })
             continue
         }
@@ -203,7 +249,8 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
                     ...entryPosition(config, entry),
                 })
             }
-            for (const found of matched ?? []) addPackage(found.directory, found.file)
+            // A module library is imported, not loaded by `types`.
+            for (const found of matched ?? []) if (!isModuleFile(found.file, host)) addPackage(found.directory, found.file, "types")
             continue
         }
 
@@ -214,7 +261,7 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
         // `"lua"`: already there.
         if (builtIn(names[0])) continue
         const found = names.map(name => findPackage(name, config.directory, host)).find(Boolean)
-        if (found) addPackage(found.directory, found.file)
+        if (found) addPackage(found.directory, found.file, "types", entry)
         else {
             problems.push({
                 file: config.path,
@@ -224,6 +271,21 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
                 ...entryPosition(config, entry),
             })
         }
+    }
+
+    // The module libraries the project depends on, then those its files
+    // import: what they declare is had by importing it, so loading one
+    // makes nothing global.
+    for (const dependency of projectDependencies(config.directory, host)) {
+        if (builtIn(dependency)) continue
+        const found = findPackage(dependency, config.directory, host)
+        if (found && isModuleFile(found.file, host)) addPackage(found.directory, found.file, "dependency")
+    }
+    for (const specifier of imports) {
+        const names = libraryPackageNames(specifier)
+        if (!names) continue
+        const found = names.map(name => findPackage(name, config.directory, host)).find(Boolean)
+        if (found && isModuleFile(found.file, host)) addPackage(found.directory, found.file, "import")
     }
 
     // What the config sets, checked against what the libraries declare.
@@ -247,7 +309,82 @@ export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = no
     const withOptions: LoweringModule[] = lowerings.map(({ directory, ...lowering }) => ({ ...lowering, options: ownValues(directory) }))
     const declarations: DeclarationsModule[] = declarationModules.map(({ directory, ...module }) => ({ ...module, options: ownValues(directory) }))
 
-    return { files, lowerings: withOptions, declarations, options, problems }
+    // Each name an import may give a module library: the package's full
+    // name, and `zod` for `@tilua-types/zod` unless a package of that name
+    // is one too.
+    const fullNames = new Set(modules.map(m => m.name))
+    const libraryModules: LibraryModule[] = modules.map(({ name, file }) => {
+        const short = shortName(name)
+        return {
+            name,
+            specifiers: short !== name && !fullNames.has(short) ? [name, short] : [name],
+            library: files.findIndex(f => pathKey(f) === pathKey(file)),
+        }
+    })
+
+    return { files, lowerings: withOptions, declarations, options, modules: libraryModules, problems }
+}
+
+/** Each name an import may give a module library, as its index in the
+ *  libraries' files — what `analyzeTypes`'s `libraryModules` takes. */
+export function libraryModuleIndex(libraries: Pick<TypeLibraries, "modules">): Map<string, number> {
+    const out = new Map<string, number>()
+    for (const module of libraries.modules) for (const specifier of module.specifiers) out.set(specifier, module.library)
+    return out
+}
+
+/** Each value the module libraries export, with the name to import it from —
+ *  the shortest a library has: `z` → `"zod"`. `libs` are the libraries'
+ *  parsed definitions files, in `files`' order. What `analyzeScopes`'s
+ *  `libraryExports` takes. */
+export function libraryImportHints(libraries: Pick<TypeLibraries, "modules">, libs: readonly Program[]): Map<string, string> {
+    const out = new Map<string, string>()
+    for (const module of libraries.modules) {
+        const lib = libs[module.library]
+        if (!lib) continue
+        const specifier = module.specifiers.reduce((a, b) => (b.length < a.length ? b : a))
+        for (const name of libraryExportedValues(lib)) if (!out.has(name)) out.set(name, specifier)
+    }
+    return out
+}
+
+/** The packages a bare import names, in the order they are looked for —
+ *  `"zod"`: ours, then a package of that name — or `undefined` for a path. */
+export function libraryPackageNames(specifier: string): string[] | undefined {
+    if (specifier.startsWith("./") || specifier.startsWith("../") || specifier.startsWith("/") || /^[A-Za-z]:[\\/]/.test(specifier)) return undefined
+    return specifier.startsWith("@") ? [specifier] : [`@tilua-types/${specifier}`, specifier]
+}
+
+/** `zod` for `@tilua-types/zod`; any other name as it is. */
+function shortName(name: string): string {
+    return name.startsWith("@tilua-types/") ? name.slice("@tilua-types/".length) : name
+}
+
+/** Is the definitions file `file` a module: does it export? Read from its
+ *  text, without parsing it: an `export` at the start of a line. */
+function isModuleFile(file: string, host: ProjectHost): boolean {
+    const text = host.readFile(file)
+    return text !== undefined && /^export\s/m.test(text)
+}
+
+/** What the nearest package.json at or above `directory` depends on, every
+ *  kind of dependency together. */
+function projectDependencies(directory: string, host: ProjectHost): string[] {
+    let at = resolve(directory)
+    for (;;) {
+        const manifest = readJson(join(at, "package.json"), host)
+        if (manifest) {
+            const names = new Set<string>()
+            for (const field of ["dependencies", "devDependencies", "peerDependencies", "optionalDependencies"]) {
+                const deps = manifest[field]
+                if (deps && typeof deps === "object") for (const name of Object.keys(deps)) names.add(name)
+            }
+            return [...names]
+        }
+        const parent = dirname(at)
+        if (parent === at) return []
+        at = parent
+    }
 }
 
 /** The options the package in `directory` declares, as far as they are

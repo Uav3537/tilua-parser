@@ -9,10 +9,11 @@ export {
     type TiluaConfig, type OutputMode, type ConfigProblem, type ConfigLookup,
 } from "./config"
 export {
-    resolveTypeLibraries, type TypeLibraries, type LoweringModule, type DeclarationsModule, type LibraryOption, type LibraryOptionType,
+    resolveTypeLibraries, libraryModuleIndex, libraryPackageNames, libraryImportHints,
+    type TypeLibraries, type LoweringModule, type DeclarationsModule, type LibraryOption, type LibraryOptionType, type LibraryModule,
 } from "./libraries"
 export type {
-    LoweringPlugin, LuaSyntax, MethodCall, MethodLowering, GlobalCall, GlobalValue, CallLowering, CallSite, ArgumentInfo,
+    LoweringPlugin, LuaSyntax, MethodCall, MethodLowering, GlobalCall, GlobalValue, ImportCall, ImportValue, CallLowering, CallSite, ArgumentInfo,
     PluginContext, EntryExports, EntryExportsLowering, FilesLayout, FilesAnswer, FilesOutput, FilesProblem,
 } from "./lowering"
 export { moduleCandidates, resolveModulePath, importExpressions } from "./modules"

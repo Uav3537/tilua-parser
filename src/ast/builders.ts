@@ -173,6 +173,19 @@ export const UNARY_PRECEDENCE = 7
 
 export const COMPOUND_ASSIGN_OPS = new Set(["+=", "-=", "*=", "/=", "//=", "%=", "^=", "??="])
 
+/** A place that can be read again without running anything: a name, or a
+ *  member or index of one whose key is a name or a literal. */
+function readsAgain(e: Expression): boolean {
+    switch (e.type) {
+        case "Identifier": return true
+        case "MemberExpression": return readsAgain(e.object)
+        case "IndexExpression":
+            return readsAgain(e.object) && (e.index.type === "Identifier" || e.index.type === "StringLiteral"
+                || e.index.type === "NumberLiteral" || e.index.type === "BooleanLiteral")
+        default: return false
+    }
+}
+
 // ============================================================
 // Parser
 // ============================================================
@@ -1193,7 +1206,7 @@ export class Parser {
     // `export const ...` / `export let ...` / `export function ...` /
     // `export type ...` / `export default <expr>`
     private parseExportStatement():
-        ExportStatement | ExportTypeAliasStatement | ExportDefaultStatement | ExportNamedStatement | ExportAllStatement {
+        ExportStatement | ExportTypeAliasStatement | ExportDefaultStatement | ExportNamedStatement | ExportAllStatement | DeclareStatement {
         const start = this.current()
         this.advance() // consume 'export'
 
@@ -1210,6 +1223,14 @@ export class Parser {
         if (this.checkIdentifierValue("type") && this.peek(1).type === "Identifier") {
             const alias = this.parseTypeAliasStatement()
             return { type: "ExportTypeAliasStatement", alias, ...spanFrom(start, this.previous()) }
+        }
+
+        // `export declare z: T`, `export declare function f(): R`: what a
+        // library's definitions file gives to `import`.
+        if (this.checkIdentifierValue("declare") &&
+            (this.peek(1).type === "Identifier" || (this.peek(1).type === "Keyword" && (this.peek(1) as any).value === "function"))) {
+            const declared = this.parseDeclareStatement()
+            return { ...declared, exported: true, ...spanFrom(start, this.previous()) }
         }
 
         if (this.startsInterface()) {
@@ -2011,6 +2032,8 @@ export class Parser {
         // A bare `return` before the next statement returns nothing: code
         // may follow it, and what begins a statement on the next line is that.
         const nextStatement = this.onNewLine() && beginsStatement(this.tokens, this.cursor)
+        const assignment = !pastLine() && !nextStatement ? this.returnedAssignment(pastLine) : undefined
+        if (assignment) return { type: "ReturnStatement", assignment, ...spanFrom(start, this.previous()) }
         if (!pastLine() && !nextStatement && this.isExpressionStart()) {
             const values = this.expressionListOr(pastLine, true)
             argument = values[0]
@@ -2024,6 +2047,34 @@ export class Parser {
             }
         }
         return { type: "ReturnStatement", argument, ...spanFrom(start, this.previous()) }
+    }
+
+    /** `return a = 1` / `return this.count += 1`: an assignment whose target
+     *  is then returned, or `undefined` — the cursor where it was — when what
+     *  follows `return` is not one. */
+    private returnedAssignment(stop: () => boolean): AssignmentStatement | CompoundAssignmentStatement | undefined {
+        if (!this.checkType("Identifier") && !this.checkPunctuator("(")) return undefined
+        const first = this.current()
+        const target = this.tryParse(() => {
+            const errors = this.errors.length
+            const target = this.parsePrefixExpression()
+            const t = this.current()
+            const assigns = t.type === "Operator" && ((t as any).value === "=" || COMPOUND_ASSIGN_OPS.has((t as any).value))
+            if (!assigns || this.errors.length > errors) throw new ParseRecover("not an assignment")
+            return target
+        })
+        if (!target) return undefined
+        this.rejectOptionalTarget(target)
+        // What is returned is the target read again, so reading it must not
+        // run anything: `t[next()]` would be a second key.
+        if (!readsAgain(target)) {
+            this.problemAt(first, "Only a name, or a member of one, can be assigned and returned at once: assign first, then return")
+        }
+        const op = (this.advance() as any).value as CompoundAssignmentStatement["operator"] | "="
+        const value = this.expressionOr(stop)
+        return op === "="
+            ? { type: "AssignmentStatement", target, value, ...spanFrom(first, this.previous()) }
+            : { type: "CompoundAssignmentStatement", operator: op, target, value, ...spanFrom(first, this.previous()) }
     }
 
     private parseTypeAliasStatement(): TypeAliasStatement {
