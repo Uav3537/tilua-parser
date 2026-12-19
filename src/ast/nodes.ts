@@ -8,6 +8,42 @@ export interface BaseNode {
 }
 
 // ============================================================
+// Documentation
+// ============================================================
+
+/** `@desc`, `@param`, `@returns` and `@deprecated`, written above what they
+ *  document. For editors and the checker alone: nothing of it is compiled. */
+export interface Docs extends BaseNode {
+    type: "Docs"
+    /** `@desc --text`, as Markdown. */
+    description?: string
+    /** `@param name --text`, in the order written. */
+    params: DocParam[]
+    returns?: DocReturns
+    /** `@deprecated`, `@deprecated replacement --reason` */
+    deprecated?: DocDeprecated
+}
+
+export interface DocParam extends BaseNode {
+    type: "DocParam"
+    name: Identifier
+    description: string
+}
+
+/** `@returns --text` */
+export interface DocReturns extends BaseNode {
+    type: "DocReturns"
+    description: string
+}
+
+export interface DocDeprecated extends BaseNode {
+    type: "DocDeprecated"
+    /** What to use instead, one name each: `task.wait` is two. */
+    replacement?: Identifier[]
+    reason?: string
+}
+
+// ============================================================
 // Program / Block
 // ============================================================
 
@@ -143,6 +179,7 @@ export interface DeclareStatement extends BaseNode {
     /** Written `export declare`: a definitions file with one is a module, and
      *  what it declares is had by `import`, never as a global. */
     exported?: boolean
+    docs?: Docs
 }
 
 /** `declare class Part extends BasePart { Shape: EnumItem }` — a *nominal*
@@ -159,6 +196,7 @@ export interface DeclareClassStatement extends BaseNode {
     /** `extends Base` — another class, with its arguments if it is generic. */
     superclass?: TypeReference
     body: TableTypeNode
+    docs?: Docs
     /** Shown as `superclass` wherever a type is printed: a class a library's
      *  declarations make (`DeclarationsAnswer.shownAsBase`), whose own name
      *  means nothing to a reader. Never written in source. */
@@ -203,6 +241,7 @@ export interface VariableDeclaration extends BaseNode {
     name: BindingTarget
     /** Absent only on `let x`. */
     init?: Expression
+    docs?: Docs
 }
 
 // ============================================================
@@ -274,6 +313,8 @@ export interface FunctionDeclaration extends BaseNode {
     name: Identifier
     func: FunctionBody
     attributes?: string[]
+    /** Of the line the body is on; each overload signature has its own. */
+    docs?: Docs
     /** TS-style overload signatures preceding the implementation (`func`). */
     signatures?: FunctionSignature[]
 }
@@ -285,6 +326,7 @@ export interface FunctionDeclarationStatement extends BaseNode {
     isMethod: boolean
     func: FunctionBody
     attributes?: string[]
+    docs?: Docs
     /** TS-style overload signatures preceding the implementation (`func`). */
     signatures?: FunctionSignature[]
 }
@@ -297,6 +339,7 @@ export interface FunctionSignature extends BaseNode {
     /** The name this signature was written with — one line of an overload
      *  set, each of which a tool can point at on its own. */
     name?: Identifier
+    docs?: Docs
     generics: GenericTypeParameter[]
     params: FunctionParameter[]
     /** The last parameter is a rest parameter (`...rest: T[]`). */
@@ -342,6 +385,7 @@ export interface ClassDeclaration extends BaseNode {
      *  has written every `abstract` member. */
     isAbstract?: boolean
     members: ClassMember[]
+    docs?: Docs
 }
 
 /** `class ... end` written where a value goes: `const Counter = class ... end`,
@@ -385,6 +429,7 @@ export interface ClassField extends BaseNode {
     isOverride?: boolean
     typeAnnotation?: TypeNode
     init?: Expression
+    docs?: Docs
 }
 
 /** `function name(...) ... end` inside a class body — `this` is bound in it.
@@ -403,6 +448,8 @@ export interface ClassMethod extends BaseNode {
     isAbstract?: boolean
     /** `override` — the class it extends has a member of this name. */
     isOverride?: boolean
+    /** Of the line the body is on; each overload signature has its own. */
+    docs?: Docs
 }
 
 /** `get name(): T ... end` / `set name(v: T) ... end` — read and written as a
@@ -417,6 +464,7 @@ export interface ClassAccessor extends BaseNode {
     func: FunctionBody
     /** `override` — the class it extends has a member of this name. */
     isOverride?: boolean
+    docs?: Docs
 }
 
 /** `constructor(...) ... end` — runs on a fresh instance. A class that
@@ -424,6 +472,7 @@ export interface ClassAccessor extends BaseNode {
 export interface ClassConstructor extends BaseNode {
     type: "ClassConstructor"
     func: FunctionBody
+    docs?: Docs
 }
 
 /** `super` — only inside a class that extends another: `super(...)` in the
@@ -596,6 +645,7 @@ export interface TypeAliasStatement extends BaseNode {
      *  bases and the body together — `definition` is `A & B & { ... }` — and
      *  two interfaces of one name are one, their members merged. */
     interface?: InterfaceParts
+    docs?: Docs
 }
 
 /** What an `interface` was written as: the shapes it extends, and its own
@@ -765,17 +815,17 @@ export type TableField =
     /** `method` for `{ m() { ... } }`: `value` is then a `FunctionExpression`
      *  taking the object as `this`, an implicit first parameter — a method,
      *  called with `:`, as `m(): R` in an object type is. */
-    | { type: "TableFieldNamed"; key: Identifier | StringLiteral; value: Expression; method?: true }
+    | { type: "TableFieldNamed"; key: Identifier | StringLiteral; value: Expression; method?: true; docs?: Docs }
     /** `[expr]: v` — computed key. */
     | { type: "TableFieldComputed"; key: Expression; value: Expression }
     /** `{ a }` shorthand — sugar for `{ a: a }`. */
-    | { type: "TableFieldShorthand"; name: Identifier }
+    | { type: "TableFieldShorthand"; name: Identifier; docs?: Docs }
     /** `{ ...expr }` — JS object spread. */
     | { type: "TableFieldSpread"; argument: Expression }
     /** `{ get name() { ... } }` / `{ set name(v) { ... } }` — read as a
      *  property, run as a function. `func` takes the object as `this`, an
      *  implicit first parameter, as a class method does. */
-    | { type: "TableFieldAccessor"; kind: "get" | "set"; key: Identifier | StringLiteral; func: FunctionBody } & BaseNode
+    | { type: "TableFieldAccessor"; kind: "get" | "set"; key: Identifier | StringLiteral; func: FunctionBody; docs?: Docs } & BaseNode
 
 /** `{ a: 1, [k]: v }` — object literal (Luau `{}` narrowed to objects only). */
 export interface TableExpression extends BaseNode {
@@ -1079,7 +1129,8 @@ export type TableTypeProperty =
         method?: boolean
         /** Written as `get name(): T` / `set name(v: T)`: what the property
          *  holds. A getter without a setter is read-only. */
-        accessor?: "get" | "set" | "both" } & BaseNode)
+        accessor?: "get" | "set" | "both"
+        docs?: Docs } & BaseNode)
 
 export interface TableTypeNode extends BaseNode {
     type: "TableTypeNode"
@@ -1131,6 +1182,8 @@ export interface FunctionTypeParameter extends BaseNode {
 
 export interface FunctionTypeNode extends BaseNode {
     type: "FunctionTypeNode"
+    /** Written above a call signature: `{ (x: number): string }`. */
+    docs?: Docs
     generics: GenericTypeParameter[]
     params: FunctionTypeParameter[]
     returnType: TypeNode

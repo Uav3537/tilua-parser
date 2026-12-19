@@ -1,4 +1,6 @@
 export interface BaseToken {
+    /** The comment after a documentation tag, on the tag's last token. */
+    doc?: SourceComment
     line: {
         start: number
         end: number
@@ -11,7 +13,7 @@ export interface BaseToken {
 
 export const Keywords = [
     'and', 'break', 'do', 'else', 'elseif',
-    'end', 'false', 'for', 'function', 'if',
+    'false', 'for', 'function', 'if',
     'in', 'nil', 'not', 'or', 'repeat',
     'return', 'then', 'true', 'until', 'while',
     'continue',
@@ -117,6 +119,10 @@ function isAlphaNumeric(ch: string): boolean {
     return isAlpha(ch) || isDigit(ch)
 }
 
+/** The tags that document a declaration. Any other `@name` is an attribute
+ *  (`@native`), and is Luau's. */
+export const DOC_TAGS: ReadonlySet<string> = new Set(["desc", "param", "returns", "deprecated"])
+
 const KeywordSet: ReadonlySet<string> = new Set(Keywords)
 
 /** What TypeScript writes where Lua writes something else, longest first:
@@ -154,6 +160,7 @@ export interface SourceComment {
     line: number
     column: number
     endLine: number
+    endColumn: number
 }
 
 export interface TokenizeOptions {
@@ -176,6 +183,8 @@ export function tokenize(source: string, options: TokenizeOptions = {}): Token[]
     const { errors, comments } = options
     const lineTemplates = !!errors && !!options.lineTemplates
     const tokens: Token[] = []
+    /** The line of the documentation tag last read: `@desc --text`. */
+    let docLine = 0
     let cursor = 0
     let line = 1
     let column = 1
@@ -293,6 +302,7 @@ export function tokenize(source: string, options: TokenizeOptions = {}): Token[]
      *  comment follows it. Anything else after it — `n-- note` — keeps
      *  Lua's reading, a comment. */
     function startsDecrement(): boolean {
+        if (docLine === line) return false
         const before = tokens[tokens.length - 1]
         if (!before || before.line.end !== line || before.column.end !== column) return false
         const touches = before.type === "Identifier" || (before.type === "Punctuator" && before.value === "]")
@@ -301,6 +311,13 @@ export function tokenize(source: string, options: TokenizeOptions = {}): Token[]
 
     function skipLineComment() {
         while (!isAtEnd() && peek() !== "\n") advance()
+    }
+
+    /** A comment beginning on a documentation tag's line is the tag's text. */
+    function comment(read: SourceComment): void {
+        comments?.push(read)
+        const before = tokens[tokens.length - 1]
+        if (before && docLine === read.line && before.line.end === read.line) before.doc ??= read
     }
 
     function skipWhitespaceAndComments() {
@@ -320,13 +337,14 @@ export function tokenize(source: string, options: TokenizeOptions = {}): Token[]
                     const level = tryLongBracketOpen()
                     if (level !== null) {
                         const text = readLongBracketContent(level)
-                        comments?.push({ text, line: startLine, column: startColumn, endLine: line })
+                        comment({ text, line: startLine, column: startColumn, endLine: line, endColumn: column })
                         continue
                     }
                 }
                 const textStart = cursor
                 skipLineComment()
-                comments?.push({ text: source.slice(textStart, cursor).replace(/\r$/, ""), line: startLine, column: startColumn, endLine: startLine })
+                const text = source.slice(textStart, cursor).replace(/\r$/, "")
+                comment({ text, line: startLine, column: startColumn, endLine: startLine, endColumn: startColumn + 2 + text.length })
                 continue
             }
             break
@@ -678,7 +696,11 @@ export function tokenize(source: string, options: TokenizeOptions = {}): Token[]
         }
 
         if (isAlpha(ch)) {
-            tokens.push(readIdentifierOrKeyword())
+            const word = readIdentifierOrKeyword()
+            const before = tokens[tokens.length - 1]
+            if (word.type === "Identifier" && DOC_TAGS.has(word.value) && before?.type === "Punctuator" &&
+                before.value === "@" && before.line.start === word.line.start) docLine = word.line.start
+            tokens.push(word)
             continue
         }
 

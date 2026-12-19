@@ -93,7 +93,7 @@ declare metatable string: {
         reverse: (self: string) => string,
         format: (self: string, ...args: unknown[]) => string,
         byte: ((self: string, i?: number) => number) & ((self: string, i: number, j: number) => number[]),
-        find: (self: string, pattern: string, init?: number, plain?: boolean) => [number, number, ...string[]] | nil,
+        find: (self: string, pattern: string, init?: number, plain?: boolean) => { first: number, last: number, captures: string[] } | nil,
         match: (self: string, pattern: string, init?: number) => [...string[]] | nil,
         gmatch: (self: string, pattern: string) => () => [string, ...string[]] | nil,
         gsub: (self: string, pattern: string, replacement: unknown, n?: number) => string,
@@ -105,6 +105,7 @@ declare metatable string: {
         endsWith: (self: string, text: string) => boolean,
         includes: (self: string, text: string) => boolean,
         indexOf: (self: string, text: string, start?: number) => number | nil,
+        charAt: (self: string, index: number) => string,
         slice: (self: string, start?: number, stop?: number) => string,
         replace: (self: string, text: string, replacement: string) => string,
         replaceAll: (self: string, text: string, replacement: string) => string,
@@ -120,34 +121,55 @@ declare metatable string: {
 -- Indices are Lua's: the first element is 1, and \`indexOf\` / \`findIndex\`
 -- answer \`nil\` rather than JavaScript's -1. \`sort\` takes Lua's comparator
 -- (true when \`a\` comes first). \`push\`, \`pop\`, \`shift\`, \`unshift\`,
--- \`sort\` and \`reverse\` change the array; everything else returns a new one.
+-- \`sort\`, \`reverse\`, \`fill\` and \`splice\` change the array; everything else returns a new one.
 -- The ones that only read take a \`readonly T[]\` too — \`as const\` lists, and
 -- what a function promised not to change — as TypeScript's \`ReadonlyArray\`.
 -- A \`filter\` whose test is a guard — \`v is S\`, or \`v => v ~= nil\` —
 -- answers an array of what it let through.
 declare metatable<T> T[]: {
     __index: {
-        find: (self: readonly T[], test: (value: T, index: number) => boolean) => T | nil,
-        findIndex: (self: readonly T[], test: (value: T, index: number) => boolean) => number | nil,
-        filter: (<S extends T>(self: readonly T[], test: (value: T, index: number) => implies value is S) => S[])
-            & ((self: readonly T[], test: (value: T, index: number) => boolean) => T[]),
-        -- A tuple maps to a tuple as long: \`[1, 2]:map(f)\` is \`[U, U]\`.
-        map: <U, L extends readonly T[]>(self: L, transform: (value: T, index: number) => U) => MappedList<L, U>,
+        -- A callback is handed the array too, as JavaScript's are.
+        find: (<S extends T>(self: readonly T[], test: (value: T, index: number, array: readonly T[]) => implies value is S) => S | nil)
+            & ((self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => T | nil),
+        findIndex: (self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => number | nil,
+        findLast: (<S extends T>(self: readonly T[], test: (value: T, index: number, array: readonly T[]) => implies value is S) => S | nil)
+            & ((self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => T | nil),
+        findLastIndex: (self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => number | nil,
+        filter: (<S extends T>(self: readonly T[], test: (value: T, index: number, array: readonly T[]) => implies value is S) => S[])
+            & ((self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => T[]),
+        -- A tuple maps to a tuple as long: \`[1, 2]:map(f)\` is \`[U, U]\`. A
+        -- callback written in the call is read for each element, which no type
+        -- can say: \`["a", "b"]:map(v => [v, 1])\` of literals is
+        -- \`[["a", number], ["b", number]]\`. The analyzer supplies that.
+        map: <U, L extends readonly T[]>(self: L, transform: (value: T, index: number, array: readonly T[]) => U) => MappedList<L, U>,
         -- What \`visit\` answers is thrown away, so it may answer anything:
         -- \`xs:forEach(x => out:push(x))\`, as TypeScript's \`void\` allows.
-        forEach: (self: readonly T[], visit: (value: T, index: number) => unknown) => void,
-        some: (self: readonly T[], test: (value: T, index: number) => boolean) => boolean,
-        every: (self: readonly T[], test: (value: T, index: number) => boolean) => boolean,
-        reduce: <U>(self: readonly T[], step: (total: U, value: T, index: number) => U, initial: U) => U,
+        forEach: (self: readonly T[], visit: (value: T, index: number, array: readonly T[]) => unknown) => void,
+        some: (self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => boolean,
+        -- Every one passing a guard says what the array holds.
+        every: (<S extends T>(self: T[], test: (value: T, index: number, array: readonly T[]) => implies value is S) => implies self is S[])
+            & (<S extends T>(self: readonly T[], test: (value: T, index: number, array: readonly T[]) => implies value is S) => implies self is readonly S[])
+            & ((self: readonly T[], test: (value: T, index: number, array: readonly T[]) => boolean) => boolean),
+        -- With no initial value the total starts as the first element, and an
+        -- empty array is an error when it runs.
+        reduce: ((self: readonly T[], step: (total: T, value: T, index: number, array: readonly T[]) => T) => T)
+            & (<U>(self: readonly T[], step: (total: U, value: T, index: number, array: readonly T[]) => U, initial: U) => U),
+        reduceRight: ((self: readonly T[], step: (total: T, value: T, index: number, array: readonly T[]) => T) => T)
+            & (<U>(self: readonly T[], step: (total: U, value: T, index: number, array: readonly T[]) => U, initial: U) => U),
         -- Asking is not adding: any value may be looked for, and finding it
         -- says it is one of the array's — \`if (names:includes(s))\` narrows \`s\`.
         -- Not finding it says nothing: \`s\` may still be a string not listed.
         includes: (self: readonly T[], value: unknown) => implies value is T,
         indexOf: (self: readonly T[], value: unknown, start?: number) => number | nil,
+        lastIndexOf: (self: readonly T[], value: unknown, start?: number) => number | nil,
+        -- Counts from 1, and back from the last when negative.
+        at: (self: readonly T[], index: number) => T | nil,
         join: (self: readonly T[], separator?: string) => string,
         concat: <U>(self: readonly T[], ...others: (readonly U[])[]) => (T | U)[],
         slice: (self: readonly T[], start?: number, stop?: number) => T[],
-        flat: (self: readonly T[]) => T[],
+        -- One level: \`[[1], [2, 3]]:flat()\` is a \`number[]\`.
+        flat: (self: readonly T[]) => (T extends readonly (infer E)[] ? E : T)[],
+        flatMap: <U>(self: readonly T[], transform: (value: T, index: number, array: readonly T[]) => U) => (U extends readonly (infer E)[] ? E : U)[],
         -- JavaScript's, as arrays rather than iterators: \`for (const [i, v] of
         -- xs:entries())\` walks positions and values, counting from 1. Unlike
         -- JavaScript's they say all that is known: of a tuple, its positions
@@ -164,6 +186,13 @@ declare metatable<T> T[]: {
         fromEntries: <L extends readonly (readonly [unknown, unknown])[]>(self: L) => FromEntries<L>,
         reverse: (self: T[]) => T[],
         sort: (self: T[], compare?: (a: T, b: T) => boolean) => T[],
+        toReversed: (self: readonly T[]) => T[],
+        toSorted: (self: readonly T[], compare?: (a: T, b: T) => boolean) => T[],
+        -- Positions \`start\` to \`stop\`, both included, as \`slice\` takes them.
+        fill: (self: T[], value: T, start?: number, stop?: number) => T[],
+        -- Takes \`count\` elements out from \`start\` on (all of them, when left
+        -- out), puts \`items\` there, and answers what it took.
+        splice: (self: T[], start: number, count?: number, ...items: T[]) => T[],
         push: (self: T[], ...args: T[]) => number,
         pop: (self: T[]) => T | nil,
         shift: (self: T[]) => T | nil,

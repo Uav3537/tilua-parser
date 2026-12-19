@@ -20,7 +20,7 @@ import { standardGlobals } from "./standardLibrary"
 import type {
     Program, Block, Statement, Expression, Identifier, TypedIdentifier,
     FunctionParameter, FunctionBody, TableField, ClassMember, GenericTypeParameter,
-    BindingTarget, ObjectPattern, ArrayPattern, IdentifierPattern,
+    BindingTarget, ObjectPattern, ArrayPattern, IdentifierPattern, Docs, TableTypeNode,
 } from "./nodes"
 
 // --------------------------------------------------------
@@ -54,6 +54,9 @@ export interface Binding {
     /** Every Identifier *usage* resolved to this binding (does not include
      *  `declarationNode` itself). */
     readonly references: Identifier[]
+    /** Where documentation names it: `@param name`, `@deprecated name`. No
+     *  use of it, but a rename has to reach them. */
+    docReferences?: Identifier[]
     /** True for globals pre-registered via `analyzeScopes`'s
      *  `builtinGlobals` option (e.g. `game`, `script`, `print`). Such
      *  bindings are never given a `declarationNode` from assignment
@@ -82,6 +85,12 @@ export interface ScopeAnalysis {
      *  identifiers are never entered here — they aren't variable refs. */
     readonly bindingOf: Map<Identifier | IdentifierPattern, BindingId>
     readonly bindings: Map<BindingId, Binding>
+    /** The names documentation writes, as `bindingOf` has the code's. Apart
+     *  from it, since none of them is a use. */
+    readonly docBindingOf: ReadonlyMap<Identifier, BindingId>
+    /** What `name` would mean if written where `use`, a name the walk
+     *  resolved, is. */
+    readonly lookup: (name: string, use: Identifier) => BindingId | undefined
     /** Redeclaration-in-same-scope and assignment-to-const errors. */
     readonly diagnostics: ScopeDiagnostic[]
     /** Convenience: every global binding's id, keyed by name. Global
@@ -144,6 +153,12 @@ interface Scope {
     readonly declarations: Map<string, BindingId>
 }
 
+/** The function a value is, when it is written as one. */
+function functionOf(value: Expression | undefined): FunctionBody | undefined {
+    while (value?.type === "ParenthesizedExpression") value = value.expression
+    return value?.type === "FunctionExpression" ? value.func : undefined
+}
+
 function childScope(parent: Scope): Scope {
     return { parent, declarations: new Map() }
 }
@@ -175,12 +190,55 @@ class Analyzer {
         this.moduleScope = childScope(this.globalScope)
         this.visitBlock(program.body, this.moduleScope)
         this.resolveForwardReferences()
+        this.resolveDocs()
         if (this.options.reportUndeclared) this.reportUndeclared(program)
         return {
             bindingOf: this.bindingOf,
             bindings: this.bindings,
+            docBindingOf: this.docBindingOf,
+            lookup: (name, use) => {
+                const scope = this.scopeOf.get(use)
+                return scope && this.lookup(scope, name)
+            },
             diagnostics: this.diagnostics,
             globalsByName: this.globalScope.declarations,
+        }
+    }
+
+    // ---------------- documentation ----------------
+
+    private readonly docBindingOf = new Map<Identifier, BindingId>()
+    private readonly scopeOf = new Map<Identifier, Scope>()
+    /** Each `@deprecated` replacement, with the scope it was written in: what
+     *  it names may be declared further down. */
+    private readonly replacements: { node: Identifier; scope: Scope; ofType: boolean }[] = []
+    /** The documentation of each function whose parameters are to come. */
+    private readonly docsOfFunction = new Map<FunctionBody, Docs>()
+
+    /** `beside` are the members next to a documented one, which a replacement
+     *  names before it does anything in scope. */
+    private noteDocs(docs: Docs | undefined, scope: Scope, func?: FunctionBody, beside?: ReadonlySet<string>, ofType = false): void {
+        if (!docs) return
+        const path = docs.deprecated?.replacement
+        const replacement = path?.length === 1 && beside?.has(path[0].name) ? undefined : path?.[0]
+        if (replacement) this.replacements.push({ node: replacement, scope, ofType })
+        if (func) this.docsOfFunction.set(func, docs)
+    }
+
+    private nameInDocs(node: Identifier, id: BindingId | undefined): void {
+        const binding = id === undefined ? undefined : this.bindings.get(id)
+        if (!binding || this.docBindingOf.has(node)) return
+        this.docBindingOf.set(node, binding.id)
+        ;(binding.docReferences ??= []).push(node)
+    }
+
+    private resolveDocs(): void {
+        for (const { node, scope, ofType } of this.replacements) {
+            const id = this.lookup(scope, node.name)
+            // A type gives way to a type: only a class or an import is one
+            // and has a binding, too.
+            const declaredBy = id === undefined ? undefined : this.bindings.get(id)!.declaredBy
+            if (!ofType || (declaredBy && declaredBy !== "function")) this.nameInDocs(node, id)
         }
     }
 
@@ -377,6 +435,7 @@ class Analyzer {
         const id = this.resolve(scope, identifier.name)
         this.bindingOf.set(identifier, id)
         this.bindings.get(id)!.references.push(identifier)
+        this.scopeOf.set(identifier, scope)
         if (this.typeQueryDepth === 0) this.checkTypeOnly(id, identifier)
         this.checkUseBeforeDefine(identifier, id)
         this.noteDeferred(identifier, scope, id, false)
@@ -411,6 +470,7 @@ class Analyzer {
         const id = this.resolve(scope, identifier.name)
         this.bindingOf.set(identifier, id)
         this.bindings.get(id)!.references.push(identifier)
+        this.scopeOf.set(identifier, scope)
         this.recordPossibleGlobalDefinition(id, identifier)
         this.checkTypeOnly(id, identifier)
         this.checkConstAssign(id, identifier)
@@ -537,6 +597,7 @@ class Analyzer {
     private visitStatement(stmt: Statement, scope: Scope): void {
         switch (stmt.type) {
             case "VariableDeclaration": {
+                this.noteDocs(stmt.docs, scope, functionOf(stmt.init))
                 // Initializers see the *old* bindings — `const x = x` reads
                 // the outer `x`, not the one being declared.
                 if (stmt.init) this.visitExpression(stmt.init, scope)
@@ -558,11 +619,13 @@ class Analyzer {
                 }
                 if (stmt.implementationName) this.reference(scope, stmt.implementationName)
                 for (const signature of stmt.signatures ?? []) this.visitSignature(signature, scope)
+                this.noteDocs(stmt.docs, scope, stmt.func)
                 this.visitFunctionBody(stmt.func, scope)
                 return
             }
 
             case "ClassDeclaration": {
+                this.noteDocs(stmt.docs, scope)
                 if (!this.hoisted.has(stmt.name)) this.declare(scope, stmt.name.name, "local", stmt.name, true, "class")
                 this.visitClassBody(stmt, scope)
                 return
@@ -585,6 +648,7 @@ class Analyzer {
                     }
                 }
                 for (const signature of stmt.signatures ?? []) this.visitSignature(signature, scope)
+                this.noteDocs(stmt.docs, scope, stmt.func)
                 this.visitFunctionBody(stmt.func, scope, stmt.isMethod)
                 return
             }
@@ -725,10 +789,12 @@ class Analyzer {
                 return
 
             case "DeclareStatement":
+                this.noteDocs(stmt.docs, scope)
                 this.visitType(stmt.valueType, scope)
                 return
 
             case "DeclareClassStatement":
+                this.noteDocs(stmt.docs, scope, undefined, undefined, true)
                 this.visitGenerics(stmt.generics, scope)
                 if (stmt.superclass) this.visitType(stmt.superclass, scope)
                 this.visitType(stmt.body, scope)
@@ -745,6 +811,7 @@ class Analyzer {
                 // Type-level names live in a separate namespace from value
                 // bindings, but a `typeof x` inside the definition reads a
                 // value.
+                this.noteDocs((stmt.type === "TypeAliasStatement" ? stmt : stmt.alias).docs, scope, undefined, undefined, true)
                 this.visitGenerics(
                     (stmt.type === "TypeAliasStatement" ? stmt : stmt.alias).generics, scope)
                 this.visitType(stmt.type === "TypeAliasStatement" ? stmt.definition : stmt.alias.definition, scope)
@@ -840,6 +907,9 @@ class Analyzer {
                 this.declare(fnScope, param.name, kind, param)
             }
         })
+        for (const param of this.docsOfFunction.get(func)?.params ?? []) {
+            this.nameInDocs(param.name, fnScope.declarations.get(param.name.name))
+        }
         this.visitType(func.returnType, fnScope)
         const loops = this.loopDepth
         const labels = this.loopLabels
@@ -862,9 +932,12 @@ class Analyzer {
             params: { typeAnnotation?: TypeNode }[]
             returnType?: TypeNode
             generics?: { constraint?: TypeNode; default?: TypeNode }[]
+            docs?: Docs
         },
         scope: Scope,
+        beside?: ReadonlySet<string>,
     ): void {
+        this.noteDocs(signature.docs, scope, undefined, beside)
         this.visitGenerics(signature.generics, scope)
         for (const param of signature.params) this.visitType(param.typeAnnotation, scope)
         this.visitType(signature.returnType, scope)
@@ -892,14 +965,16 @@ class Analyzer {
         if (node.superclass) this.reference(outer, node.superclass)
         for (const argument of node.superArguments ?? []) this.visitType(argument, scope)
         for (const shape of node.implements ?? []) this.visitType(shape, scope)
+        const names = new Set(node.members.flatMap(m => (m.type === "ClassConstructor" ? [] : [m.name.name])))
         for (const member of node.members) {
+            this.noteDocs(member.docs, scope, member.type === "ClassField" ? functionOf(member.init) : member.func, names)
             switch (member.type) {
                 case "ClassField":
                     this.visitType(member.typeAnnotation, scope)
                     if (member.init) this.visitExpression(member.init, scope)
                     break
                 case "ClassMethod":
-                    for (const signature of member.signatures ?? []) this.visitSignature(signature, scope)
+                    for (const signature of member.signatures ?? []) this.visitSignature(signature, scope, names)
                     this.visitFunctionBody(member.func, scope, member.func.isMethod)
                     break
                 case "ClassAccessor":
@@ -925,11 +1000,18 @@ class Analyzer {
      *  namespace and are not this pass's business. */
     private visitType(node: TypeNode | undefined, scope: Scope): void {
         if (!node) return
-        const walk = (value: unknown): void => {
+        const walk = (value: unknown, beside?: ReadonlySet<string>): void => {
             if (!value || typeof value !== "object") return
             if (Array.isArray(value)) {
-                for (const item of value) walk(item)
+                for (const item of value) walk(item, beside)
                 return
+            }
+            if ((value as { type?: unknown }).type === "Docs") {
+                this.noteDocs(value as Docs, scope, undefined, beside)
+                return
+            }
+            if ((value as { type?: unknown }).type === "TableTypeNode") {
+                beside = new Set((value as TableTypeNode).properties.flatMap(p => (p.type === "TableTypeProperty" ? [p.name] : [])))
             }
             if ((value as { type?: unknown }).type === "TypeofTypeNode") {
                 // A type query: naming a type-only import here is fine.
@@ -942,7 +1024,7 @@ class Analyzer {
                 return
             }
             for (const key of Object.keys(value)) {
-                if (key !== "line" && key !== "column") walk((value as Record<string, unknown>)[key])
+                if (key !== "line" && key !== "column") walk((value as Record<string, unknown>)[key], beside)
             }
         }
         walk(node)
@@ -976,9 +1058,12 @@ class Analyzer {
                 this.visitFunctionBody(expr.func, scope)
                 return
 
-            case "TableExpression":
-                for (const field of expr.fields) this.visitTableField(field, scope)
+            case "TableExpression": {
+                const names = new Set(expr.fields.flatMap(f => ("key" in f && f.type !== "TableFieldComputed"
+                    ? [f.key.type === "Identifier" ? f.key.name : f.key.value] : f.type === "TableFieldShorthand" ? [f.name.name] : [])))
+                for (const field of expr.fields) this.visitTableField(field, scope, names)
                 return
+            }
 
             case "ArrayExpression":
                 for (const el of expr.elements) {
@@ -1011,6 +1096,7 @@ class Analyzer {
 
             case "CallExpression":
                 this.visitExpression(expr.callee, scope)
+                for (const argument of expr.typeArguments ?? []) this.visitType(argument, scope)
                 for (const arg of expr.arguments) this.visitExpression(arg, scope)
                 return
 
@@ -1034,6 +1120,7 @@ class Analyzer {
             case "MethodCallExpression":
                 // `.method` is a method name, not a variable ref.
                 this.visitExpression(expr.object, scope)
+                for (const argument of expr.typeArguments ?? []) this.visitType(argument, scope)
                 for (const arg of expr.arguments) this.visitExpression(arg, scope)
                 return
 
@@ -1067,13 +1154,15 @@ class Analyzer {
         }
     }
 
-    private visitTableField(field: TableField, scope: Scope): void {
+    private visitTableField(field: TableField, scope: Scope, beside: ReadonlySet<string>): void {
         switch (field.type) {
             case "TableFieldNamed":
+                this.noteDocs(field.docs, scope, functionOf(field.value), beside)
                 // `.name` is a field name, not a variable ref.
                 this.visitExpression(field.value, scope)
                 return
             case "TableFieldShorthand":
+                this.noteDocs(field.docs, scope, undefined, beside)
                 // `{ a }` reads `a` from scope (sugar for `{ a: a }`).
                 this.reference(scope, field.name)
                 return
@@ -1085,6 +1174,7 @@ class Analyzer {
                 this.visitExpression(field.value, scope)
                 return
             case "TableFieldAccessor":
+                this.noteDocs(field.docs, scope, field.func, beside)
                 this.visitFunctionBody(field.func, scope)
                 return
         }

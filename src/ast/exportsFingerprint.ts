@@ -4,7 +4,7 @@
  */
 import type { ModuleExports } from "./analyzeTypes"
 import type { GenericRefType } from "./typeModel"
-import type { Program } from "./nodes"
+import type { Docs, Program } from "./nodes"
 
 /** The classes a set of definitions declares. */
 export function classesOf(libs: readonly Program[]): Set<string> {
@@ -94,6 +94,10 @@ export function exportsFingerprint(exports: ModuleExports, libraryClasses: Reado
         out.push("{")
         for (const key of Object.keys(record)) {
             if (key === "origin" || key === "owner") continue
+            if (key === "docs") {
+                out.push("docs=", docsAsText(record.docs as Docs | undefined))
+                continue
+            }
             out.push(key, "=")
             if (!write(record[key])) return false
         }
@@ -101,5 +105,15 @@ export function exportsFingerprint(exports: ModuleExports, libraryClasses: Reado
         return true
     }
     const whole = { values: exports.values, types: exports.types, default: exports.default }
+    for (const name of exports.docsOf ? [...exports.values.keys(), "default"] : []) {
+        const docs = exports.docsOf?.(name)
+        if (docs) out.push(name, docsAsText(docs))
+    }
     return write(whole) ? out.join(" ") : undefined
+}
+
+/** What documentation says, wherever it stands: a line added above it
+ *  changes nothing an importer shows. */
+function docsAsText(docs: Docs | undefined): string {
+    return JSON.stringify(docs, (key, value) => (key === "line" || key === "column" ? undefined : value)) ?? ""
 }

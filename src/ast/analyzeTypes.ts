@@ -4,9 +4,11 @@ import type {
     ObjectPattern, ArrayPattern, ObjectPatternProperty, ReturnStatement, AssignmentStatement, MemberExpression, IndexExpression,
     TableExpression, ArrayExpression, IfStatement, TypePredicateNode, DeclareClassStatement, DeclareStatement,
     ClassDeclaration, TypeAliasStatement, ExportTypeAliasStatement, ClassExpression, ClassLike, ClassMember,
-    GenericForStatement, MethodCallExpression, DeclareMetatableStatement, TryStatement, CatchClause, BinaryExpression, CompoundAssignmentStatement,
+    Docs, DocParam, DocReturns, GenericForStatement, MethodCallExpression, DeclareMetatableStatement, TryStatement, CatchClause, BinaryExpression, CompoundAssignmentStatement,
 } from "./nodes"
 import { LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeScopes"
+import { checkDocs, DocsIndex, type DocsContext, type NamedType } from "./checkDocs"
+import { docsOfAll } from "./docs"
 import { preludeProgram } from "./prelude"
 import { standardLibrary } from "./standardLibrary"
 import { isModuleLibrary, libraryExportedTypes, libraryExportedValues, libraryTypeNames } from "./libraryModules"
@@ -14,13 +16,13 @@ import {
     type Type, type ObjectProperty, type ObjectType, type FunctionType, type TypePredicate, type ClassInfo, type ClassVariance,
     type GenericRefType, type IntersectionType, type TypeOrigin, objectKeywordType,
     anyType, unknownType, declaredUnknownType, neverType, nilType, voidType, booleanType, numberType, stringType, threadType, bufferType,
-    primitive, literal, arrayOf, mappedList, tuple, tupleMembers, spread, hasSpread, objectType, fn, union, intersection, optional,
+    primitive, literal, arrayOf, mappedList, brokenTypeArgument, tuple, tupleMembers, spread, hasSpread, objectType, fn, union, intersection, optional,
     typeParam, substitute, unify, containsTypeParam, matchInfer, setAliasExpander, setDeferredBound, setBuiltinMember, difference,
     widen, isAssignable, overlaps, narrowTo, narrowExclude, narrowTruthy, narrowFalsy,
     isClassType,
     isPossiblyFalsy, isPossiblyTruthy, THIS_TYPE, withThis, tupleMeta, tupleLength, minLengthOf, tupleParams, type ArrayType, type TupleType,
     formatType, typeKey, mergeObjectMembers, withAliasName, equalTypes, withoutReceiver,
-    pack, isPack, returnedList, type PackType, type TypeParamType,
+    documented, pack, isPack, returnedList, type PackType, type TypeParamType,
 } from "./typeModel"
 
 // ============================================================
@@ -31,7 +33,7 @@ export interface TypeDiagnostic {
     /** Usually an expression or statement; a type where the type is wrong
      *  (`declare class A extends NotAClass`), or a block where nothing in it
      *  is to blame (a function that never returns). Only its span is read. */
-    node: Expression | Statement | TypeNode | Block | ClassMember
+    node: Expression | Statement | TypeNode | Block | ClassMember | DocParam | DocReturns
     message: string
     /** Code that runs as written but cannot be what was meant — a test that
      *  always comes out the same. An editor shows it as a warning, and it
@@ -39,8 +41,11 @@ export interface TypeDiagnostic {
     severity?: "warning"
     /** A change that answers it, for an editor to offer: `append` written
      *  right after `node` — `.success` after a `pcall(f)` that is tested
-     *  as it is. */
+     *  as it is — or `replace` in its place, with `import` brought in. */
     fix?: { title: string; append: string }
+        | { title: string; replace: string; import?: { name: string; from: string } }
+    /** `node` names something `@deprecated`: an editor strikes it out. */
+    deprecated?: true
 }
 
 /** One kind of value a type can hold at run time: what Luau's `type()` says
@@ -172,7 +177,16 @@ export interface TypeAnalysis {
     readonly typeofTables: ReadonlyMap<Expression, "array" | "object">
     /** The members a value's metatable `__index` gives it — what an editor
      *  offers after `:`. Empty for a value no metatable matches. */
-    readonly metatableMembers: (type: Type) => ReadonlyMap<string, Type>
+    readonly metatableMembers: (type: Type) => ReadonlyMap<string, ObjectProperty>
+    /** What was written above a name's declaration — in this file, the module
+     *  it is imported from, or a library. A member's is on its property, an
+     *  overload's on its signature. */
+    readonly docsOf: (id: BindingId) => Docs | undefined
+    /** What was written above a type's declaration, by the name this module
+     *  has it under: `Shape`, `Shapes.Circle`. */
+    readonly typeDocsOf: (name: string) => Docs | undefined
+    /** A member as a type has it, one its metatable gives it included. */
+    readonly propertyOf: (type: Type, name: string) => ObjectProperty | undefined
     /** The defaults of a generic this module declares, as `ExportedType.defaults`. */
     readonly typeDefaults: (generics: readonly GenericTypeParameter[]) => (Type | undefined)[]
     /** Each run of statements no path reaches: what follows a `return`,
@@ -215,6 +229,8 @@ export interface ExportedType {
     /** Each parameter's default, resolved where it was written, in terms of
      *  the parameters before it. Absent when none has one. */
     readonly defaults?: readonly (Type | undefined)[]
+    /** What was written above its declaration. */
+    readonly docs?: Docs
 }
 
 /** What a module makes available to `import`. Which names it has is read
@@ -227,6 +243,8 @@ export interface ModuleExports {
     readonly types: ReadonlyMap<string, ExportedType>
     /** `export default <expr>`. */
     readonly default?: Type
+    /** What documents an exported name, `default` included. */
+    readonly docsOf?: (name: string) => Docs | undefined
 }
 
 /** A module's types: what it exports, worked out as importers ask, and the
@@ -342,6 +360,7 @@ export function analyzeModule(
                 const d = done()
                 return d ? d.default : ahead().default?.()
             },
+            docsOf: name => analyzer.exportedDocs(name),
         },
         check,
     }
@@ -516,6 +535,7 @@ function finalExports(
                     exportedTypes.set(declaration.name.name, {
                         type: instance,
                         ...exportedParams(declaration.typeParams, types),
+                        ...documented(declaration.docs),
                     })
                 }
             }
@@ -523,14 +543,14 @@ function finalExports(
         } else if (stmt.type === "ExportTypeAliasStatement") {
             const name = stmt.alias.name.name
             const type = types.aliases.get(name)
-            if (type) exportedTypes.set(name, { type, ...exportedParams(stmt.alias.generics, types) })
+            if (type) exportedTypes.set(name, { type, ...exportedParams(stmt.alias.generics, types), ...documented(types.typeDocsOf(name)) })
         } else if (stmt.type === "ExportDefaultStatement") {
             if (stmt.declaration.type === "ClassDeclaration") {
                 const id = byDeclaration.get(stmt.declaration.name)
                 defaultType = (id !== undefined ? types.bindingType.get(id) : undefined) ?? anyType
                 const instance = types.aliases.get(stmt.declaration.name.name)
                 if (instance) {
-                    const exported = { type: instance, ...exportedParams(stmt.declaration.typeParams, types) }
+                    const exported = { type: instance, ...exportedParams(stmt.declaration.typeParams, types), ...documented(stmt.declaration.docs) }
                     exportedTypes.set(stmt.declaration.name.name, exported)
                     // `import Box from "./box"` brings the type in as well as
                     // the class table, under whatever the importer calls it.
@@ -548,7 +568,7 @@ function finalExports(
                     const id = scopes.bindingOf.get(s.local)
                     if (id !== undefined && !stmt.typeOnly) setValue(s.exported.name, types.bindingType.get(id) ?? anyType)
                     const alias = types.aliases.get(s.local.name)
-                    if (alias) exportedTypes.set(s.exported.name, { type: alias, ...exportedParams(aliasGenerics(s.local.name), types) })
+                    if (alias) exportedTypes.set(s.exported.name, { type: alias, ...exportedParams(aliasGenerics(s.local.name), types), ...documented(types.typeDocsOf(s.local.name)) })
                     // An imported `z` takes its types, `z.ZodIssue`, along.
                     const imported = stmt.typeOnly ? undefined : importOf(s.local.name)
                     if (imported?.from) {
@@ -727,7 +747,7 @@ const MAX_SPREAD_VARIANTS = 16
 function applySpreadShape(into: { entries: [string, ObjectProperty][]; indexer?: Indexer }, shape: SpreadShape, asConst: boolean): void {
     for (const [name, property] of shape.properties) {
         const missing = property.optional || shape.mayBeMissing
-        const copied: ObjectProperty = { type: property.type, optional: property.optional, readonly: asConst || undefined }
+        const copied: ObjectProperty = { type: property.type, optional: property.optional, readonly: asConst || undefined, ...documented(property.docs) }
         if (!missing) {
             into.entries.push([name, copied])
             continue
@@ -751,6 +771,7 @@ function mergeShapes(shapes: readonly SpreadShape[]): SpreadShape {
         return [name, {
             type: union(present.map(p => p.type)),
             optional: present.length < shapes.length || present.some(p => p.optional),
+            ...documented(docsOfAll(present.map(p => p.docs))),
         }]
     })
     let indexer: Indexer | undefined
@@ -1186,6 +1207,8 @@ interface AliasDef {
     runtimeClass?: ClassDeclaration
     /** Declared by the prelude or a library rather than the file. */
     library?: boolean
+    /** What is written above it: the first of several interfaces' to say. */
+    docs?: Docs
 }
 
 /** Cycles met while working a type out, across every analyzer: an import
@@ -1544,10 +1567,11 @@ function registerAliasDefsIn(aliasDefs: Map<string, AliasDef>, block: Block, lay
                 node,
                 ...(alias.interface ? { interface: true } : {}),
                 ...(layering ? { library: true } : {}),
+                ...documented(previous ? docsOfAll([previous.docs, alias.docs]) : alias.docs),
             })
         }
         if (stmt.type === "DeclareClassStatement") {
-            aliasDefs.set(stmt.name.name, { params: stmt.generics, node: stmt.body, class: stmt })
+            aliasDefs.set(stmt.name.name, { params: stmt.generics, node: stmt.body, class: stmt, ...documented(stmt.docs) })
         }
         // A class declares a type as well as a value: the name of the
         // class is the type of its instances.
@@ -1568,6 +1592,7 @@ function runtimeClassDef(declaration: ClassDeclaration): AliasDef {
             line: declaration.line, column: declaration.column,
         } as unknown as TypeNode,
         runtimeClass: declaration,
+        ...documented(declaration.docs),
     }
 }
 
@@ -1942,7 +1967,10 @@ class TypeAnalyzer {
             this.visitBlock(this.program.body, env)
             this.resolveDeferredDeclares()
             if (this.options.reportUnknownTypes) this.reportUnknownTypes()
-            if (this.emitDiagnostics) this.checkLibraryTypeNames()
+            if (this.emitDiagnostics) {
+                this.checkLibraryTypeNames()
+                this.diagnostics.push(...checkDocs(this.docsContext, this.docs))
+            }
         })
         return {
             typeOf: this.typeOf,
@@ -1961,6 +1989,9 @@ class TypeAnalyzer {
             typeofTables: this.typeofTables,
             unreachable: [...this.unreachable.values()],
             metatableMembers: type => this.metatableMembers(type),
+            docsOf: id => this.docs.of(id),
+            typeDocsOf: name => this.typeDocs(name),
+            propertyOf: (type, name) => this.inContext(() => this.propertyOf(type, name)),
             typeDefaults: generics => this.typeDefaults(generics),
             diagnostics: this.diagnostics,
         }
@@ -1985,6 +2016,92 @@ class TypeAnalyzer {
             setDeferredBound(outer[1])
             setBuiltinMember(outer[2])
         }
+    }
+
+    // --------------------------------------------------------
+    // Documentation
+    // --------------------------------------------------------
+
+    private docsIndex: DocsIndex | undefined
+    private get docs(): DocsIndex {
+        return (this.docsIndex ??= new DocsIndex(this.docsContext))
+    }
+
+    /** Calls whose signature, one of several, is `@deprecated`. */
+    private readonly deprecatedCalls = new Map<Expression, Docs>()
+
+    private noteSignature(call: Expression, fns: readonly FunctionType[], picked: FunctionType | undefined): void {
+        if (fns.length > 1 && picked?.docs?.deprecated) this.deprecatedCalls.set(call, picked.docs)
+        else this.deprecatedCalls.delete(call)
+    }
+
+    private get docsContext(): DocsContext {
+        return {
+            program: this.program, scopes: this.scopes, typeOf: this.typeOf,
+            patternSourceType: this.patternSourceType as ReadonlyMap<ObjectPattern, Type>,
+            aliases: this.aliases, deprecatedCalls: this.deprecatedCalls,
+            knowsNames: this.options.reportUnknownTypes ?? false,
+            bindingIdByName: (name, node) => this.bindingIdByName(name, node),
+            typeOfBinding: id => this.bindingType.get(id),
+            globalType: name => this.options.globalTypes?.[name] ??
+                (this.libGlobalTypes.has(name) && !this.importedOnly.has(name) ? this.libGlobalTypes.get(name) : undefined),
+            globalDocs: name => (this.importedOnly.has(name) ? undefined : this.declaredDocs(name)),
+            moduleFor: specifier => this.moduleFor(specifier),
+            resolveType: node => this.silently(() => this.resolveType(node)),
+            signaturesOf: type => this.overloadsOf(withoutNil(this.expand(type))),
+            propertyOf: (type, name) => this.propertyOf(type, name),
+            classSide: (stmt, isStatic) => (isStatic ? this.classValueType(stmt) : this.instanceType(stmt)),
+            typeDocs: name => this.typeDocs(name),
+            typeNamed: name => this.typeNamed(name),
+            isWritten: id => (this.bindingFacts().writes.get(id)?.length ?? 0) > 0,
+        }
+    }
+
+    private typeDocs(name: string): Docs | undefined {
+        return this.aliasDefs.has(name) ? this.aliasDefs.get(name)!.docs : this.importedTypes.get(name)?.docs
+    }
+
+    private typeNamed(name: string): NamedType | undefined {
+        const def = this.aliasDefs.get(name)
+        if (def) {
+            return {
+                origin: def.library || !this.aliasDefs.own(name) ? "library" : "own", generic: def.params.length > 0,
+                type: () => this.silently(() => this.aliases.get(name)),
+            }
+        }
+        const imported = this.importedTypes.get(name)
+        return imported && { origin: "import", generic: imported.params.length > 0, type: () => imported.type }
+    }
+
+    exportedDocs(name: string): Docs | undefined {
+        this.prepare()
+        return this.docs.ofExport(name)
+    }
+
+    /** What the `declare`s of a name say, the program's own after the
+     *  libraries'. */
+    private declaredDocs(name: string): Docs | undefined {
+        const deferred = this.deferredDeclares.get(name)
+        const all = [...this.libDeclares.get(name) ?? [], ...this.ownDeclares.get(name) ?? [], ...(deferred ? [deferred] : [])]
+        return all.every(s => s.valueType.type === "FunctionTypeNode")
+            ? docsOfAll(all.map(s => s.docs))
+            : all.findLast(s => s.docs)?.docs
+    }
+
+    /** The member itself — its type, its `?`, what was written above it —
+     *  where `propertyType` is only what reading it gives. */
+    private propertyOf(raw: Type, name: string, depth = 0): ObjectProperty | undefined {
+        if (depth > 8) return undefined
+        const t = this.deferredAccess(this.expand(raw))
+        if (t.kind === "object" && t.properties.has(name)) return t.properties.get(name)
+        if (t.kind === "union" || t.kind === "intersection") {
+            const found = t.types.flatMap(m => this.propertyOf(m, name, depth + 1) ?? [])
+            return found.find(p => p.docs?.deprecated) ?? found.find(p => p.docs) ?? found[0]
+        }
+        if (t.kind === "typeParam") return t.constraint && this.propertyOf(t.constraint, name, depth + 1)
+        if (t.kind === "difference") return this.propertyOf(t.base, name, depth + 1)
+        const inherited = this.metatableMember(t, name)
+        return inherited && { ...inherited.property, type: inherited.type }
     }
 
     // --------------------------------------------------------
@@ -2141,6 +2258,7 @@ class TypeAnalyzer {
             type: type ?? ref,
             params,
             required: generics.filter(g => !g.default).length,
+            ...documented(this.typeDocs(name)),
             ...(generics.some(g => g.default)
                 ? { get defaults() { return analyzer.inContext(() => analyzer.typeDefaults(generics)) } }
                 : {}),
@@ -2205,6 +2323,7 @@ class TypeAnalyzer {
         const exports: ModuleExports = {
             values: new ExportTable<Type>(() => undefined, () => values),
             types: new ExportTable<ExportedType>(() => undefined, () => types),
+            docsOf: name => this.declaredDocs(name),
         }
         this.libraryExportTables.add(exports)
         return exports
@@ -2368,7 +2487,7 @@ class TypeAnalyzer {
                     ? (node as unknown as ExportTypeAliasStatement).alias
                     : undefined
             if (!alias || this.aliasDefs.has(alias.name.name)) return
-            this.aliasDefs.set(alias.name.name, { params: alias.generics, node: alias.definition })
+            this.aliasDefs.set(alias.name.name, { params: alias.generics, node: alias.definition, ...documented(alias.docs) })
         })
     }
 
@@ -2853,6 +2972,7 @@ class TypeAnalyzer {
         const construct = {
             optional: false,
             readonly: true,
+            ...documented(stmt.members.find(m => m.type === "ClassConstructor")?.docs),
             // Kept, so a class extending it can read what it takes; reaching
             // it from outside is the error.
             ...(stmt.isAbstract ? { abstract: true } : {}),
@@ -3048,7 +3168,7 @@ class TypeAnalyzer {
                     ? widen(this.infer(member.init, new Map()))
                     : anyType
             put(member.isStatic, member.name.name, {
-                type, optional: false, ...(member.isReadonly ? { readonly: true } : {}),
+                type, optional: false, ...(member.isReadonly ? { readonly: true } : {}), ...documented(member.docs),
             })
         }
         for (const member of stmt.members) {
@@ -3062,6 +3182,7 @@ class TypeAnalyzer {
                         : this.inferFunctionBody(member.func, new Map())
                     put(member.isStatic, member.name.name, {
                         type, optional: false, ...(member.isAbstract ? { abstract: true } : {}),
+                        ...documented(member.signatures ? docsOfAll(member.signatures.map(s => s.docs)) ?? member.docs : member.docs),
                     })
                     break
                 }
@@ -3076,12 +3197,14 @@ class TypeAnalyzer {
                             type: signature.returns,
                             optional: false,
                             readonly: existing === undefined || existing.readonly !== false,
+                            ...documented(member.docs ?? existing?.docs),
                         })
                     } else {
                         put(member.isStatic, member.name.name, {
                             type: existing?.type ?? signature.params[signature.params.length - 1]?.type ?? anyType,
                             optional: false,
                             readonly: false,
+                            ...documented(existing?.docs ?? member.docs),
                         })
                     }
                     break
@@ -3488,7 +3611,8 @@ class TypeAnalyzer {
     /** A `declare` on top of what earlier ones said about the same name: a
      *  function adds an overload, a table adds members. */
     private declaredOver(prev: Type | undefined, stmt: DeclareStatement): Type {
-        const t = this.resolveType(stmt.valueType)
+        const resolved = this.resolveType(stmt.valueType)
+        const t = resolved.kind === "function" && stmt.docs ? { ...resolved, docs: stmt.docs } : resolved
         const overload = prev && stmt.valueType.type === "FunctionTypeNode" &&
             (prev.kind === "function" || prev.kind === "intersection")
         return overload ? intersection([prev, t]) : this.mergeDeclared(prev, t)
@@ -4092,18 +4216,24 @@ class TypeAnalyzer {
                         // TypeScript interface does. Declaration order is the
                         // resolution order.
                         const prev = entries[at][1]
-                        entries[at] = [p.name, { ...prev, type: intersection([prev.type, vt]) }]
+                        const signed = (type: Type, docs: Docs | undefined): Type =>
+                            (type.kind === "function" && docs ? { ...type, docs } : type)
+                        entries[at] = [p.name, {
+                            ...prev,
+                            type: intersection([signed(prev.type, prev.docs), signed(vt, p.docs)]),
+                            docs: docsOfAll([prev.docs, p.docs]),
+                        }]
                         continue
                     }
                     seen.set(p.name, entries.length)
-                    entries.push([p.name, { type: vt, optional: p.optional, readonly: p.readonly }])
+                    entries.push([p.name, { type: vt, optional: p.optional, readonly: p.readonly, ...documented(p.docs) }])
                 }
                 const object = objectType(entries, indexer)
                 // `{ (x: number): string, name: string }`: a value that is
                 // called, and has members too — the functions and the members
                 // together. With no members it is just the functions.
                 if (node.callSignatures?.length) {
-                    const calls = node.callSignatures.map(sig => this.resolveType(sig))
+                    const calls = node.callSignatures.map(sig => ({ ...this.resolveType(sig), ...documented(sig.docs) }) as Type)
                     return intersection(entries.length || indexer ? [...calls, object] : calls)
                 }
                 return object
@@ -4332,11 +4462,15 @@ class TypeAnalyzer {
                     // with `K = "click"` takes `(x: number, y: number)`.
                     const list = t.restIsWhole && varargs ? this.expand(varargs) : undefined
                     if (list?.kind === "tuple" && !hasSpread(list)) {
-                        return fn([...params, ...tupleParams(list)], this.reduceType(t.returns), list.rest, t.typeParams, t.predicate)
+                        return {
+                            ...fn([...params, ...tupleParams(list)], this.reduceType(t.returns), list.rest, t.typeParams, t.predicate),
+                            ...documented(t.docs),
+                        }
                     }
                     return {
                         ...fn(params, this.reduceType(t.returns), varargs, t.typeParams, t.predicate),
                         ...(t.restIsWhole ? { restIsWhole: true } : {}),
+                        ...documented(t.docs),
                     }
                 }
                 case "object": {
@@ -4712,6 +4846,7 @@ class TypeAnalyzer {
                     type: from?.optional ? withoutNil(value) : value,
                     optional: t.optional ?? from?.optional ?? false,
                     readonly: t.readonly ?? from?.readonly,
+                    ...documented(source && key.kind === "literal" ? this.propertyOf(source, String(key.value))?.docs : undefined),
                 }])
             }
         }
@@ -4870,7 +5005,10 @@ class TypeAnalyzer {
                         // intersecting rather than by mutating the receiver.
                         const grown = intersection([
                             recv,
-                            objectType([[memberName, { type: fnType, optional: false }]]),
+                            objectType([[memberName, {
+                                type: fnType, optional: false,
+                                ...documented(docsOfAll((stmt.signatures ?? []).map(s => s.docs)) ?? stmt.docs),
+                            }]]),
                         ])
                         this.bindingType.set(targetId, grown)
                         this.setBinding(env, targetId, grown)
@@ -5105,7 +5243,9 @@ class TypeAnalyzer {
                 }
                 const actual = this.returnedBy(stmt, env)
                 this.checkReturn(stmt, declared, actual, env)
-                if (this.returnTypes) this.returnTypes.push(actual)
+                // Read for one element of a `map`, a branch only another one
+                // takes answers nothing.
+                if (this.returnTypes && !(this.placeEnv && this.ruledOut(this.placeEnv, env))) this.returnTypes.push(actual)
                 return
             }
 
@@ -5176,7 +5316,7 @@ class TypeAnalyzer {
                     const id = this.bindingIdByName(stmt.namespaceImport.name, stmt.namespaceImport)
                     if (id !== undefined) {
                         const members: [string, ObjectProperty][] = [...(usable?.values ?? [])]
-                            .map(([name, type]) => [name, { type, optional: false, readonly: true }])
+                            .map(([name, type]) => [name, { type, optional: false, readonly: true, ...documented(usable?.docsOf?.(name)) }])
                         if (usable?.default) members.push(["default", { type: usable.default, optional: false, readonly: true }])
                         this.bindingType.set(id, usable ? objectType(members) : anyType)
                     }
@@ -5935,7 +6075,12 @@ class TypeAnalyzer {
             const candidates: Type[] = []
             for (const f of fns) {
                 const i = place + selfOf(f)
-                const declared = i < f.params.length ? f.params[i].type : f.varargs
+                const written = i < f.params.length ? f.params[i].type : f.varargs
+                // `reduce<string[]>(f, [])`: the `[]` is wanted as what the
+                // call says `U` is.
+                const declared = written && f.given && f.typeParams
+                    ? this.reduceType(substitute(written, new Map(f.given.map((t, k) => [f.typeParams![k], t]))))
+                    : written
                 // Before inference, `boundParams` substitutes unconstrained T
                 // with any. Keep a structural parameter's real generic shape
                 // as literal context, otherwise `{ nested: T }` loses the
@@ -6134,18 +6279,35 @@ class TypeAnalyzer {
         return resolved
     }
 
-    /** `<T = Instance>`: what a call falls back to for a parameter it neither
-     *  is given nor can infer. */
+    /** `<T extends Instance = Instance>`: what a call holds a parameter to, and
+     *  falls back to for one it neither is given nor can infer. */
     private withTypeParamDefaults(type: Type, generics: readonly GenericTypeParameter[]): Type {
         if (type.kind !== "function") return type
         const defaults: Record<string, Type> = {}
+        const constraints: Record<string, Type> = {}
         for (const generic of generics) {
+            const bound = generic.constraint && this.lookupTypeParam(generic.name)?.constraint
+            if (bound) constraints[generic.name] = bound
             if (generic.default) defaults[generic.name] = this.resolveType(generic.default)
         }
-        return Object.keys(defaults).length ? { ...type, typeParamDefaults: defaults } : type
+        return {
+            ...type,
+            ...(Object.keys(defaults).length ? { typeParamDefaults: defaults } : {}),
+            ...(Object.keys(constraints).length ? { typeParamConstraints: constraints } : {}),
+        }
     }
 
-    private inferTypeArgs(f: FunctionType, argTypes: (Type | undefined)[], explicit?: readonly Type[]): Map<string, Type> {
+    /** The signatures a call that writes its type arguments out can mean:
+     *  those with a place for each, as TypeScript picks them, each told what
+     *  they are. None has enough places: all of them, and the count is what
+     *  is reported. */
+    private givenTypeArguments(fns: FunctionType[], explicit: readonly Type[] | undefined): FunctionType[] {
+        if (!explicit?.length) return fns
+        const taking = fns.filter(f => (f.typeParams?.length ?? 0) >= explicit.length)
+        return (taking.length ? taking : fns).map(f => (f.typeParams?.length ? { ...f, given: explicit } : f))
+    }
+
+    private inferTypeArgs(f: FunctionType, argTypes: (Type | undefined)[], explicit: readonly Type[] | undefined = f.given): Map<string, Type> {
         const subst = new Map<string, Type>()
         // `f<Folder>(x)`: what the call says takes precedence over what its
         // arguments would suggest.
@@ -6304,6 +6466,7 @@ class TypeAnalyzer {
      *  checked only against its constraint — `<K extends keyof Services>`
      *  accepts `"Players"` but not `""`. */
     private overloadAccepts(f: FunctionType, argTypes: Type[], spread?: SpreadInfo): boolean {
+        if (brokenTypeArgument(f, t => this.reduceType(t))) return false
         // From a spread on, every argument is one of the array's values.
         const at = (i: number): Type | undefined => {
             if (!spread || i < spread.index) return argTypes[i]
@@ -6370,7 +6533,8 @@ class TypeAnalyzer {
         // answer is the signature's alone.
         const known = this.boundParamsCache.get(f)
         if (known) return known
-        const bounds = new Map<string, Type>(f.typeParams.map(name => [name, anyType]))
+        const bounds = new Map<string, Type>(f.typeParams.map((name, i) => [name, f.given?.[i] ?? anyType]))
+        const given = new Set(f.typeParams.slice(0, f.given?.length ?? 0))
         const seen = new WeakSet<object>()
         const walk = (value: unknown): void => {
             if (!value || typeof value !== "object" || seen.has(value)) return
@@ -6383,7 +6547,7 @@ class TypeAnalyzer {
             // A class is never generic, and walking into one walks every
             // class it can reach.
             if (t.kind === "object" && t.class) return
-            if (t.kind === "typeParam" && typeof t.name === "string" && bounds.has(t.name)
+            if (t.kind === "typeParam" && typeof t.name === "string" && bounds.has(t.name) && !given.has(t.name)
                 && t.constraint && !containsTypeParam(t.constraint)) {
                 bounds.set(t.name, this.reduceType(t.constraint))
             }
@@ -6637,11 +6801,36 @@ class TypeAnalyzer {
         placed = false,
     ): void {
         if (!this.emitDiagnostics) return
-        if (fns.length > 1) {
+        // Of several signatures, the one this many arguments can mean is the one
+        // to explain, a guard's own (`filter`'s `v is S`) aside.
+        // So is one of several told apart by a string, `new("Part")`, where the
+        // string is another's.
+        const meant = (f: FunctionType): boolean => argsFor(f).every((arg, i) => {
+            const wanted = f.params[i]?.type
+            return wanted?.kind !== "literal" || arg.kind !== "literal" || isAssignable(arg, wanted)
+        })
+        const sized = fns.length > 1 && (placed || !this.spreadOf(written, selfOf(fns[0])))
+            ? fns.filter(f => {
+                const { min, max } = this.arityOf(f)
+                const given = argsFor(f).length
+                return overloadTier(f) > 0 && given >= min && (max === undefined || given <= max) && meant(f)
+            })
+            : fns
+        if (fns.length > 1 && sized.length !== 1 && !sized.some(f => f.given && f.params.some(p => p.type.kind === "literal"))) {
             this.diagnostics.push({ node: call, message: "No overload matches this call" })
             return
         }
-        const f = fns[0]
+        // A string that is one signature's own says it is the one meant.
+        const f = sized.find(f => f.params.some((p, i) => p.type.kind === "literal" && argsFor(f)[i]?.kind === "literal")) ?? sized[0]
+        const broken = brokenTypeArgument(f, t => this.reduceType(t))
+        if (broken) {
+            const node = (call as { typeArguments?: TypeNode[] }).typeArguments?.[broken.index]
+            this.diagnostics.push({
+                node: node ?? call,
+                message: `Type '${formatType(broken.given)}' does not satisfy the constraint '${briefType(broken.constraint)}'`,
+            })
+            return
+        }
         const args = argsFor(f)
         // A callback waiting on the call's type arguments is checked against
         // what they are for this call, as `overloadAccepts` checks it.
@@ -6865,7 +7054,8 @@ class TypeAnalyzer {
         const names = sig.generics.map(g => g.name)
         // Recorded against the signature itself: one line of an overload set
         // reads as what that line declares, not as the whole set.
-        const record = (type: Type): Type => {
+        const record = (read: Type): Type => {
+            const type = sig.docs ? { ...read, docs: sig.docs } as Type : read
             this.typeOfTypeNode.set(sig as unknown as TypeNode, type)
             return type
         }
@@ -7860,12 +8050,12 @@ class TypeAnalyzer {
      *  string metatable's `__index`. The last declaration to give the name
      *  wins. The language's own metatables are declared in the prelude, in
      *  tilua, like any library's; a library adds to them the same way. */
-    private metatableMember(t: Type, name: string): { type: Type; source: MethodSource } | undefined {
+    private metatableMember(t: Type, name: string): { type: Type; source: MethodSource; property: ObjectProperty } | undefined {
         const indexes = this.metatableIndexes(t)
         for (let i = indexes.length - 1; i >= 0; i--) {
             const { table, source } = indexes[i]
             const property = table.kind === "object" ? table.properties.get(name) : undefined
-            if (property) return { type: this.reduceType(property.type), source }
+            if (property) return { type: this.reduceType(property.type), source, property }
         }
         return undefined
     }
@@ -7878,11 +8068,11 @@ class TypeAnalyzer {
         return this.metatablesOf(t).length > 0
     }
 
-    private metatableMembers(t: Type): Map<string, Type> {
-        const members = new Map<string, Type>()
+    private metatableMembers(t: Type): Map<string, ObjectProperty> {
+        const members = new Map<string, ObjectProperty>()
         for (const { table } of this.metatableIndexes(t)) {
             if (table.kind !== "object") continue
-            for (const [name, property] of table.properties) members.set(name, this.reduceType(property.type))
+            for (const [name, property] of table.properties) members.set(name, { ...property, type: this.reduceType(property.type) })
         }
         return members
     }
@@ -8596,7 +8786,7 @@ class TypeAnalyzer {
                     return anyType
                 }
                 const members: [string, ObjectProperty][] = [...exports.values]
-                    .map(([name, type]) => [name, { type, optional: false, readonly: true }])
+                    .map(([name, type]) => [name, { type, optional: false, readonly: true, ...documented(exports.docsOf?.(name)) }])
                 if (exports.default) members.push(["default", { type: exports.default, optional: false, readonly: true }])
                 return objectType(members)
             }
@@ -8947,8 +9137,9 @@ class TypeAnalyzer {
         }
         const callee = this.callMetamethod(opened) ?? opened
         const united = this.unionSignatures(callee)
-        const fns = united ?? this.overloadsOf(callee)
+        let fns = united ?? this.overloadsOf(callee)
         const explicit = this.explicitTypeArguments(expr, fns)
+        fns = this.givenTypeArguments(fns, explicit)
         const argTypes = this.inferArguments(expr.arguments, fns, () => 0, (_, args) => args, env, explicit)
         // `part.FindFirstChild("A")`: a method read with `.` and called
         // without the receiver it takes first. Said as that, and read as the
@@ -8971,6 +9162,7 @@ class TypeAnalyzer {
             const ways = this.spreadAlternatives(expr, expr.arguments, argTypes, fns, (_, a) => a, () => 0, explicit, arityFits)
             if (ways) return ways
             const picked = this.pickOverload(fns, args, undefined, spread)
+            this.noteSignature(expr, fns, picked)
             if (!united) {
                 const distributed = this.distributedReturn(fns, args, picked, (_, a) => a)
                 if (distributed) return distributed
@@ -9196,6 +9388,82 @@ class TypeAnalyzer {
         })
     }
 
+    /** `tuple:map(callback)`, place by place: `["a", "b"]:map(v => [v, 1])` is
+     *  `[["a", number], ["b", number]]`, where `MappedList` can only say that
+     *  each place holds any of the results. So a callback written in the call
+     *  is read once for each different element, its parameter that element.
+     *  `undefined` when that would say no more than `whole`, what the
+     *  signature answers, or would take too many reads. */
+    private mapByPlace(
+        args: readonly Expression[], picked: FunctionType, list: Type, whole: Type, env: FlowEnv,
+    ): Type | undefined {
+        const callback = args.length === 1 ? unwrapParens(args[0]) : undefined
+        if (callback?.type !== "FunctionExpression") return undefined
+        const { func } = callback
+        const param = func.params[0]
+        if (!param || param.rest || param.typeAnnotation || param.default || func.returnType || func.generics.length) return undefined
+        const context = this.contextualParams.get(param)
+        if (!context) return undefined
+
+        const raw = this.expand(list)
+        const tuples: TupleType[] = []
+        for (const member of raw.kind === "union" ? raw.types : [raw]) {
+            const t = this.expand(member)
+            if (t.kind !== "tuple" || hasSpread(t) || minLengthOf(t) < t.elements.length) return undefined
+            tuples.push(t)
+        }
+        const places = tuples.flatMap(t => (t.rest ? [...t.elements, t.rest] : t.elements))
+        const distinct: Type[] = []
+        for (const place of places) {
+            if (!distinct.some(d => equalTypes(d, place))) distinct.push(place)
+        }
+        if (distinct.length < 2) return undefined
+        // One plain result for every place: there is nothing to tell apart.
+        const answers = this.expand(whole)
+        const results = (answers.kind === "union" ? answers.types : [answers])
+            .flatMap(t => (t.kind === "tuple" ? t.elements : [t]))
+        if (results.every(t => t.kind === "primitive" || t.kind === "any" || t.kind === "never")) return undefined
+        // A `map` inside a `map` multiplies the reads.
+        const reads = this.placeReads * distinct.length
+        if (reads > MAX_PLACE_READS) return undefined
+
+        const wanted = this.contextualReturnOf.get(func)
+        const outer = this.placeReads
+        const outerEnv = this.placeEnv
+        this.placeReads = reads
+        this.placeEnv = env
+        const made: Type[] = []
+        try {
+            // That was read from every element's result at once.
+            this.contextualReturnOf.delete(func)
+            for (const element of distinct) {
+                this.contextualParams.set(param, element)
+                const read = this.quietly(() => this.infer(args[0], env))
+                const one = this.expand(this.callReturn(picked, [tuple([element]), read]))
+                if (one.kind !== "tuple" || one.elements.length !== 1) return undefined
+                made.push(one.elements[0])
+            }
+        } finally {
+            this.placeReads = outer
+            this.placeEnv = outerEnv
+            this.contextualParams.set(param, context)
+            if (wanted) this.contextualReturnOf.set(func, wanted)
+            // What the body's names and expressions are is kept by node: read
+            // it as it was again, so an editor shows `v` as any element.
+            this.quietly(() => this.infer(args[0], env))
+        }
+        const mapped = (element: Type): Type => made[distinct.findIndex(d => equalTypes(d, element))]
+        return union(tuples.map(t => ({
+            ...tupleMeta(tuple(t.elements.map(mapped), t.rest && mapped(t.rest)), t),
+            readonly: undefined,
+        })))
+    }
+
+    /** How many times over the code being read is read, for `mapByPlace`. */
+    private placeReads = 1
+    /** What was known where the `map` being read for one element is written. */
+    private placeEnv: FlowEnv | undefined
+
     private inferMethodCall(expr: Extract<Expression, { type: "MethodCallExpression" }>, objType: Type, env: FlowEnv): Type {
         this.checkPrivateMember(expr.method, objType, expr.method.name)
         this.checkStringMember(expr.method, objType, literal(expr.method.name))
@@ -9221,8 +9489,9 @@ class TypeAnalyzer {
         // The name is the method, where the call is what it answers.
         this.typeOf.set(expr.method, method)
         const united = this.unionSignatures(method)
-        const fns = united ?? this.overloadsOf(method)
+        let fns = united ?? this.overloadsOf(method)
         const explicit = this.explicitTypeArguments(expr, fns)
+        fns = this.givenTypeArguments(fns, explicit)
         const argTypes = this.inferArguments(expr.arguments, fns, f => (this.takesSelf(f) ? 1 : 0),
             (f, args) => (this.takesSelf(f) ? [objType, ...args] : args), env, explicit)
         if (fns.length) {
@@ -9254,6 +9523,7 @@ class TypeAnalyzer {
                 (f, a) => (this.takesSelf(f) ? [objType, ...a] : a), selfOf, explicit, arityFits)
             if (ways) return ways
             const picked = this.pickOverload(fns, args, withSelf, spread)
+            this.noteSignature(expr, fns, picked)
             if (!united) {
                 const distributed = this.distributedReturn(fns, args, picked,
                     (f, a) => (this.takesSelf(f) ? [objType, ...a] : a))
@@ -9263,7 +9533,11 @@ class TypeAnalyzer {
                     this.checkInferredArguments(expr, expr.arguments, picked, withSelf(picked), self, explicit)
                     const written = placedAll ? args : this.positional(expr.arguments, this.constArgs(picked, expr.arguments, argTypes, env, self))
                     if (topLevelParams(picked.returns).size) this.widensInLet.add(expr)
-                    return this.callReturn(picked, this.takesSelf(picked) ? [objType, ...written] : written, explicit)
+                    const whole = this.callReturn(picked, this.takesSelf(picked) ? [objType, ...written] : written, explicit)
+                    const byPlace = fromMetatable?.source.origin === "language" && expr.method.name === "map" && !explicit
+                        ? this.mapByPlace(expr.arguments, picked, objType, whole, env)
+                        : undefined
+                    return byPlace ?? whole
                 }
             }
             if (arityFits && !picked) this.reportArguments(expr, expr.arguments, fns, withSelf, selfOf, placedAll)
@@ -9740,7 +10014,7 @@ class TypeAnalyzer {
                 // Read once the rest is known: `this` is the object.
                 methods.push(field)
                 put(field.key.type === "Identifier" ? field.key.name : field.key.value,
-                    { type: this.writtenSignature(field.value.func), optional: false, readonly: asConst })
+                    { type: this.writtenSignature(field.value.func), optional: false, readonly: asConst, ...documented(field.docs) })
                 continue
             }
             if (field.type === "TableFieldNamed") {
@@ -9751,7 +10025,7 @@ class TypeAnalyzer {
                 const v = asConst ? inferred
                     : genericContext ? this.keepContextualLiterals(inferred, context, field.value)
                     : this.widenUnlessAsked(inferred, field.value)
-                put(key, { type: v, optional: false, readonly: asConst })
+                put(key, { type: v, optional: false, readonly: asConst, ...documented(field.docs) })
             } else if (field.type === "TableFieldShorthand") {
                 const inferred = (asConst || genericContext)
                     ? this.inferAsConst(field.name, env)
@@ -9760,7 +10034,7 @@ class TypeAnalyzer {
                     type: asConst ? inferred
                         : genericContext ? this.keepContextualLiterals(inferred, context, field.name)
                         : this.widenUnlessAsked(inferred, field.name),
-                    optional: false, readonly: asConst,
+                    optional: false, readonly: asConst, ...documented(field.docs),
                 })
             } else if (field.type === "TableFieldComputed") {
                 const k = this.infer(field.key, env)
@@ -9941,7 +10215,10 @@ class TypeAnalyzer {
         })
         for (const [name, slot] of held) {
             const at = entries.findIndex(([key]) => key === name)
-            const property: ObjectProperty = { type: slot.type ?? anyType, optional: false, ...(slot.get && !slot.set ? { readonly: true } : {}) }
+            const property: ObjectProperty = {
+                type: slot.type ?? anyType, optional: false, ...(slot.get && !slot.set ? { readonly: true } : {}),
+                ...documented(accessors.find(a => a.docs && keyOf(a) === name)?.docs),
+            }
             if (at >= 0) entries[at] = [name, property]
             else entries.push([name, property])
         }
@@ -11886,7 +12163,7 @@ class TypeAnalyzer {
         const is = (name: Identifier | undefined): boolean => name !== undefined && this.bindingIdByName(name.name, name) === id
         if (is(statement.namespaceImport)) {
             const members: [string, ObjectProperty][] = [...exports.values]
-                .map(([name, type]) => [name, { type, optional: false, readonly: true }])
+                .map(([name, type]) => [name, { type, optional: false, readonly: true, ...documented(exports.docsOf?.(name)) }])
             if (exports.default) members.push(["default", { type: exports.default, optional: false, readonly: true }])
             return objectType(members)
         }
@@ -12366,6 +12643,9 @@ function containsTypeQuery(node: unknown): boolean {
 /** `Uppercase<T>` and friends are built in, and resolve only once their
  *  argument is a known string. */
 const STRING_INTRINSICS = new Set(["Uppercase", "Lowercase", "Capitalize", "Uncapitalize"])
+/** The most reads of one callback `mapByPlace` makes, nested ones included. */
+const MAX_PLACE_READS = 64
+
 const OBJECT_INTRINSICS = new Set(["ObjectKeys", "ObjectValues", "ObjectEntries"])
 const INTRINSICS = new Set([...STRING_INTRINSICS, ...OBJECT_INTRINSICS, "ClassName"])
 

@@ -69,7 +69,7 @@ declare function assert<T>(value: T, message?: string): asserts value
 -- \`string.match\`, \`string.gsub\`, \`string.byte\`, \`math.modf\`, \`math.frexp\`,
 -- \`next\`, \`select\`, \`unpack\`, \`loadstring\`, \`pairs\`, \`ipairs\` and
 -- \`string.gmatch\` below.
-type PcallResult<T> = { success: true, data: T, error: nil } | { success: false, data: nil, error: unknown }
+type PcallResult<T, E = unknown> = { success: true, data: T, error: nil } | { success: false, data: nil, error: E }
 
 declare function pcall<A extends unknown[], T>(fn: (...args: A) => T, ...args: A): PcallResult<T>
 declare function xpcall<A extends unknown[], T>(fn: (...args: A) => T, handler: (err: unknown) => unknown, ...args: A): PcallResult<T>
@@ -78,8 +78,11 @@ declare function xpcall<A extends unknown[], T>(fn: (...args: A) => T, handler: 
 declare function select(n: "#", ...args: unknown[]): number
 declare function select<T>(n: number, ...args: T[]): T[]
 -- A copy of the list, or of part of it.
+declare function unpack<L extends readonly unknown[]>(list: L): ListValues<L>
 declare function unpack<V>(list: readonly V[], i?: number, j?: number): V[]
-declare function rawget(t: unknown, key: unknown): unknown
+-- \`nil\` too: a member the metatable lends is not the table's own.
+declare function rawget<V>(t: readonly V[], key: number): V | nil
+declare function rawget<T, const K>(t: T, key: K): K extends keyof T ? T[K] | nil : unknown
 declare function rawset<T>(t: T, key: unknown, value: unknown): T
 declare function rawequal(a: unknown, b: unknown): boolean
 -- What a metatable may hold, for a table of type T.
@@ -117,7 +120,9 @@ declare function setmetatable<T, M extends Metatable<T>>(t: T, mt: M): WithMetat
 declare function getmetatable(t: unknown): unknown
 declare function newproxy(addMeta?: boolean): unknown
 -- The entry after \`key\` — or nil, past the last one.
-declare function next<K, V>(t: { [K]: V }, key?: K): [K, V] | nil
+declare function next<V>(t: readonly V[], key?: number): [number, V] | nil
+-- Of a table whose type names no member (\`{}\`), nothing is known.
+declare function next<T extends {}>(t: T, key?: unknown): (ObjectEntries<T> extends readonly [] ? [unknown, unknown] : ObjectEntries<T>[number]) | nil
 
 -- What \`for (const item of source)\` walks: \`step\` is called with the state
 -- and the item before it — \`first\` the first time — until it answers nil.
@@ -138,7 +143,9 @@ declare function collectgarbage(option: "count"): number
 declare function gcinfo(): number
 declare function getfenv(target?: unknown): { [string]: unknown }
 declare function setfenv<T>(target: T, env: { [string]: unknown }): T
-declare function loadstring(source: string, chunkname?: string): [((...args: unknown[]) => unknown) | nil, string | nil]
+-- Answers like \`pcall\`: \`data\` is the compiled function, \`error\` why it did
+-- not compile.
+declare function loadstring(source: string, chunkname?: string): PcallResult<(...args: unknown[]) => unknown, string>
 
 declare debug: {
     traceback: (message?: string, level?: number) => string,
@@ -152,8 +159,8 @@ declare string: {
     lower: (s: string) => string,
     rep: (s: string, n: number, sep?: string) => string,
     reverse: (s: string) => string,
-    -- Where the pattern is, then what it captured — or nil.
-    find: (s: string, pattern: string, init?: number, plain?: boolean) => [number, number, ...string[]] | nil,
+    -- Where the match starts and ends, and what it captured — or nil.
+    find: (s: string, pattern: string, init?: number, plain?: boolean) => { first: number, last: number, captures: string[] } | nil,
     -- What it captured (the whole match when there are no captures), as
     -- JavaScript's \`match\` answers — or nil.
     match: (s: string, pattern: string, init?: number) => [...string[]] | nil,
@@ -217,9 +224,13 @@ declare table: {
 }
 
 declare os: {
-    time: (t?: unknown) => number,
+    time: (t?: { year: number, month: number, day: number, hour?: number, min?: number, sec?: number, isdst?: boolean }) => number,
     clock: () => number,
-    date: (format?: string, time?: number) => unknown,
+    -- \`"*t"\` (\`"!*t"\` in UTC) is the date as a table, any other format text.
+    date: ((format: "*t" | "!*t", time?: number) => {
+        year: number, month: number, day: number, hour: number, min: number, sec: number,
+        wday: number, yday: number, isdst: boolean,
+    }) & ((format?: string, time?: number) => string),
     difftime: (a: number, b: number) => number,
 }
 
@@ -228,9 +239,13 @@ declare coroutine: {
     -- Answers like \`pcall\`: \`{ success, data, error }\`, \`data\` what the
     -- coroutine yielded or returned.
     resume: (co: thread, ...args: unknown[]) => PcallResult<unknown>,
-    yield: (...args: unknown[]) => unknown,
-    wrap: (fn: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown,
-    status: (co: thread) => string,
+    -- What comes back is what the other side hands over, which neither call
+    -- can see: \`coroutine.yield<number>()\` says it, and
+    -- \`coroutine.wrap<[string], number>(f)\` what the function made takes
+    -- and answers — yielded or returned.
+    yield: <T = unknown>(...args: unknown[]) => T,
+    wrap: <A extends unknown[] = unknown[], R = unknown>(fn: (...args: any[]) => unknown) => (...args: A) => R,
+    status: (co: thread) => "running" | "suspended" | "normal" | "dead",
     running: () => thread,
 }
 

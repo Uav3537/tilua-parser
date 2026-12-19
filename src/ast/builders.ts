@@ -1,5 +1,6 @@
-import { tokenize, LexError, type Token, type SourceComment } from "@lexer/lexer"
+import { tokenize, LexError, DOC_TAGS, type Token, type SourceComment } from "@lexer/lexer"
 import { readDirectives, type Directives } from "./directives"
+import { checkFunctionTags, docText, writtenParams, type Documented } from "./docs"
 import type {
     Program, Block, Statement, Expression, TypeNode,
     VariableDeclaration, FunctionDeclaration, FunctionDeclarationStatement,
@@ -10,7 +11,7 @@ import type {
     ImportStatement, ImportSpecifier, ExportStatement, ExportDefaultStatement, DeclareStatement,
     DeclareClassStatement, DeclareMetatableStatement, ExportNamedStatement, ExportSpecifier, ExportAllStatement,
     FunctionName, TypedIdentifier, GenericTypeParameter, FunctionSignature, TypePredicateNode,
-    MappedTypeNode, ErrorStatement,
+    MappedTypeNode, ErrorStatement, Docs,
     BindingTarget, IdentifierPattern, ObjectPattern, ObjectPatternProperty,
     ArrayPattern, ArrayPatternElement, SpreadElement,
     Identifier, NilLiteral, BooleanLiteral, NumberLiteral, StringLiteral,
@@ -196,10 +197,10 @@ export interface ParserOptions {
      *  first one. The returned AST has an `ErrorStatement` wherever a statement
      *  could not be parsed. */
     recover?: boolean
-    /** Recovery only: read where a block ends from indentation when an `end`
+    /** Recovery only: read where a block ends from indentation when a `}`
      *  is missing — a line indented no deeper than the line that opened the
      *  block is past it. Valid code never needs this; `parseWithRecovery`
-     *  reparses with it when the first pass found an `end` missing. */
+     *  reparses with it when the first pass found a `}` missing. */
     indentation?: boolean
 }
 
@@ -207,7 +208,7 @@ export interface ParserOptions {
  *  outside a function, so skipping a broken expression stops there. */
 const STATEMENT_KEYWORDS = new Set([
     "const", "let", "while", "for", "return", "do", "repeat", "break", "continue",
-    "import", "export", "end", "else", "elseif", "until", "then",
+    "import", "export", "else", "elseif", "until", "then",
 ])
 
 /** What a recovery skip is inside of. A `}` closing a block — a body of
@@ -360,8 +361,7 @@ export class Parser {
     // In recovery mode a syntax error costs as little of the tree as it can.
     // A broken expression becomes an `ErrorExpression` where it stood; a broken
     // field, element or argument is skipped up to the next `,`; a missing `)`,
-    // `}`, `then`, `do` or `end` is recorded and parsing goes on as if it were
-    // there. Only what none of these cover abandons a whole statement.
+    // `}` is recorded and parsing goes on as if it were there. Only what none of these cover abandons a whole statement.
 
     /** An error at the position of the one before it is the same problem seen
      *  again, and is not recorded twice. */
@@ -491,25 +491,6 @@ export class Parser {
         if (this.matchKeyword(value)) return
         if (!this.recover) this.error(`Expected keyword '${value}'`)
         this.softError(`Expected keyword '${value}'`)
-    }
-
-    /** The `end` of the block `opener` began. */
-    private expectEnd(opener: Token): void {
-        if (this.checkKeyword("end") && !this.endBelongsOutside(opener)) {
-            this.advance()
-            return
-        }
-        if (!this.recover) this.error("Expected keyword 'end'")
-        this.softError(`Expected 'end' to close '${this.describeToken(opener)}' on line ${opener.line.start}`)
-        this.missingEnd = true
-    }
-
-    /** Indentation mode: an `end` indented less than the line that opened the
-     *  block closes something outside it. */
-    private endBelongsOutside(opener: Token): boolean {
-        if (!this.indentation) return false
-        const t = this.current()
-        return t.line.start > opener.line.start && t.column.start < this.indentOf(opener)
     }
 
     /** Indentation mode: a statement indented no deeper than the line that
@@ -652,7 +633,7 @@ export class Parser {
         const body = this.parseBlock()
         if (!this.isAtEnd()) {
             if (!this.recover) this.error("Expected end of file")
-            // A stray `end` (or `else`, `until`) at the top: skip it and read on.
+            // A stray `else` (or `until`) at the top: skip it and read on.
             while (!this.isAtEnd()) {
                 this.softError("Expected end of file")
                 this.advance()
@@ -670,7 +651,6 @@ export class Parser {
     private isBlockEnd(): boolean {
         return this.isAtEnd() ||
             this.checkPunctuator("}") ||
-            this.checkKeyword("end") ||
             this.checkKeyword("else") ||
             this.checkKeyword("elseif") ||
             this.checkKeyword("until")
@@ -680,13 +660,11 @@ export class Parser {
     // Bodies
     // ------------------------------------------------------------
     // tilua writes a block in braces — `if (ready) { ... }`, `function f() {
-    // ... }`. The `end` spellings Lua uses are still read, so a file written
-    // in them keeps working while it is being moved over.
+    // ... }`.
     //
     // A condition is in parentheses because `f {}` is a call: without them
     // `if ready { ... }` would be a call of `ready` and then a block. With
-    // them the form is decided by looking past the closing parenthesis, which
-    // is why a parenthesized condition in the older spelling still reads.
+    // them the form is decided by looking past the closing parenthesis.
     // ============================================================
 
     /** `{ ... }` — a block in braces. */
@@ -850,25 +828,199 @@ export class Parser {
         return this.parseIdentifier()
     }
 
-    private parseAttributes(): { attributes: string[]; start: Token } {
-        const start = this.current()
+    private parseAttributes(): { attributes: string[]; docs?: Docs; start?: Token } {
+        let start: Token | undefined
+        let docs: Docs | undefined
         const attributes: string[] = []
-        while (this.current().type === "Punctuator" && (this.current() as any).value === "@") {
+        while (this.checkPunctuator("@")) {
+            if (this.atDocs()) {
+                docs = this.parseDocs(docs)
+                continue
+            }
+            start ??= this.current()
             this.advance()
             attributes.push(this.expectIdentifier().value)
         }
-        return { attributes, start }
+        return { attributes, docs, start }
+    }
+
+    // ============================================================
+    // Documentation: `@desc --text` above a declaration
+    // ============================================================
+
+    /** Is there a documentation tag `offset` tokens on? */
+    private atDocs(offset = 0): boolean {
+        const tag = this.peek(offset + 1)
+        return this.punctuatorAt(offset, "@") && tag.type === "Identifier" && DOC_TAGS.has(tag.value) &&
+            tag.line.start === this.peek(offset).line.start
+    }
+
+    /** How many tokens the documentation `offset` tokens on takes. */
+    private docsLength(offset = 0): number {
+        let end = offset
+        while (this.atDocs(end)) {
+            const line = this.peek(end).line.start
+            while (this.peek(end).type !== "EOF" && this.peek(end).line.start === line) end++
+        }
+        return end - offset
+    }
+
+    /** The tags here, added to `before` when an attribute came in between. */
+    private parseDocs(before?: Docs): Docs | undefined {
+        if (!this.atDocs()) return before
+        const start = this.current()
+        const docs: Docs = before ?? { type: "Docs", params: [], ...spanFrom(start, start) }
+        while (this.atDocs()) this.parseDocTag(docs)
+        const last = this.previous()
+        docs.line = { start: docs.line.start, end: last.doc?.endLine ?? last.line.end }
+        docs.column = { start: docs.column.start, end: last.doc?.endColumn ?? last.column.end }
+        return docs
+    }
+
+    private parseDocTag(docs: Docs): void {
+        const at = this.advance() // '@'
+        const word = this.advance() as Token & { value: string }
+        const tag = word.value
+        const line = at.line.start
+        const onLine = (): boolean => !this.isAtEnd() && this.current().line.start === line
+        /** A name on the tag's line, before its comment. */
+        const named = (): boolean => !this.previous().doc && onLine() && this.checkType("Identifier")
+
+        let name: Identifier | undefined
+        let replacement: Identifier[] | undefined
+        let broken = false
+        const problem = (message: string): void => {
+            broken = true
+            this.docProblem(message)
+        }
+        if (tag === "param") {
+            if (named()) name = this.parseIdentifier()
+            else problem("Expected a parameter name after '@param'")
+        } else if (tag === "deprecated" && named()) {
+            replacement = [this.parseIdentifier()]
+            while (!this.previous().doc && onLine() && this.matchPunctuator(".")) {
+                if (!named()) {
+                    problem(NO_MEMBER_NAME)
+                    break
+                }
+                replacement.push(this.parseIdentifier())
+            }
+        }
+        const written = [`@${tag}`, name?.name ?? replacement?.map(n => n.name).join(".")].filter(Boolean).join(" ")
+        if (!broken && !this.previous().doc && (tag !== "deprecated" || onLine())) problem(`Expected '--' after '${written}'`)
+        // The rest of a tag that went wrong is no code, unless it begins some.
+        if (broken) while (!this.previous().doc && onLine() && !this.checkType("Keyword") && !this.checkPunctuator("@")) this.advance()
+
+        const comment = this.previous().doc
+        const text = comment ? docText(comment) : ""
+        const span = spanFrom(at, this.previous())
+        const once = (known: unknown, what = `@${tag}`): boolean => {
+            if (known) this.problemAt(at, `Duplicate '${what}'`)
+            return !known
+        }
+        if (tag === "desc") {
+            if (once(docs.description !== undefined)) docs.description = text
+        } else if (tag === "returns") {
+            if (once(docs.returns)) docs.returns = { type: "DocReturns", description: text, ...span }
+        } else if (tag === "deprecated") {
+            if (once(docs.deprecated)) {
+                docs.deprecated = { type: "DocDeprecated", ...(replacement ? { replacement } : {}), ...(text ? { reason: text } : {}), ...span }
+            }
+        } else if (name) {
+            const param = name.name
+            if (once(docs.params.some(p => p.name.name === param), written)) {
+                docs.params.push({ type: "DocParam", name, description: text, ...span })
+            }
+        }
+    }
+
+    /** A tag that is not followed by what it needs. The declaration below is
+     *  still read: this costs the tag alone. */
+    private docProblem(message: string): void {
+        const before = this.previous()
+        const next = this.current()
+        const at = before.doc ? before.doc
+            : next.line.start === before.line.end && next.type !== "EOF" ? { line: next.line.start, column: next.column.start }
+            : { line: before.line.end, column: before.column.end }
+        const error = new ParseError(`${message}, got '${before.doc ? "--" : this.describeToken(next)}'`, at.line, at.column)
+        if (!this.recover) throw error
+        this.record(error)
+    }
+
+    /** Put `docs` on what it is written above. */
+    private document(node: Documented, docs: Docs | undefined, name: string): void {
+        if (!docs) return
+        if (node.type === "TableTypeIndexer") {
+            this.problemAt(docs as unknown as Token, "An index signature has no name to document")
+            return
+        }
+        node.docs = docs
+        const params = writtenParams(node)
+        if (params) checkFunctionTags(docs, params, name, (at, message) => this.problemAt(at as unknown as Token, message))
+    }
+
+    private startsDocumented(): boolean {
+        let at = this.checkKeyword("export") ? 1 : 0
+        const word = (offset: number, value: string): boolean => {
+            const t = this.peek(offset)
+            return t.type === "Identifier" && t.value === value
+        }
+        const named = (offset: number): boolean => this.peek(offset).type === "Identifier"
+        if (at && word(at, "default")) {
+            // Only a class has a name there to document.
+            at++
+            return word(at, "class") && named(at + 1) || word(at, "abstract") && word(at + 1, "class") && named(at + 2)
+        }
+        const first = this.peek(at)
+        if (first.type === "Keyword") return ["const", "let", "function"].includes(first.value)
+        if (word(at, "type") || word(at, "class") || word(at, "interface")) return named(at + 1)
+        if (word(at, "abstract")) return word(at + 1, "class")
+        if (!word(at, "declare")) return false
+        const second = this.peek(at + 1)
+        if (second.type === "Keyword") return second.value === "function"
+        // `declare metatable T[]` declares nothing of a name.
+        return named(at + 1) && this.punctuatorAt(at + 2, ":") || word(at + 1, "class") && named(at + 2)
+    }
+
+    private parseDocumented(docs: Docs): Statement {
+        if (!this.startsDocumented()) {
+            const message = "Documentation goes above a 'const', 'let', 'function', 'class', 'type', 'interface', 'declare' or a member"
+            if (!this.recover) this.error(message)
+            this.softError(message)
+            return this.parseStatement()
+        }
+        const statement = this.parseStatement()
+        const declaration = statement.type === "ExportStatement" || statement.type === "ExportDefaultStatement" ? statement.declaration
+            : statement.type === "ExportTypeAliasStatement" ? statement.alias : statement
+        if (declaration.type === "VariableDeclaration") {
+            if (declaration.name.type === "IdentifierPattern") this.document(declaration, docs, declaration.name.name)
+            else this.problemAt(docs as unknown as Token, "A destructuring declares no single name to document")
+        } else if (declaration.type === "FunctionDeclaration") {
+            this.document(declaration.signatures?.[0] ?? declaration, docs, declaration.name.name)
+        } else if (declaration.type === "FunctionDeclarationStatement") {
+            const { base, path, method } = declaration.target
+            this.document(declaration.signatures?.[0] ?? declaration, docs, (method ?? path[path.length - 1] ?? base).name)
+        } else if (declaration.type === "DeclareStatement") {
+            this.document(declaration, docs, declaration.name)
+        } else if (declaration.type === "ClassDeclaration" || declaration.type === "TypeAliasStatement" || declaration.type === "DeclareClassStatement") {
+            this.document(declaration, docs, declaration.name.name)
+        }
+        return statement
     }
 
     private parseStatement(): Statement {
         const t = this.current()
 
         if (t.type === "Punctuator" && (t as any).value === "@") {
-            const { attributes, start } = this.parseAttributes()
+            const { attributes, docs, start } = this.parseAttributes()
+            if (!start) return this.parseDocumented(docs!)
             const next = this.current()
-            if (next.type === "Keyword" && (next as any).value === "function") {
-                const stmt = this.parseFunctionStatement()
-                stmt.attributes = attributes
+            const exported = next.type === "Keyword" && next.value === "export"
+            const word = exported ? this.peek(1) : next
+            if (word.type === "Keyword" && word.value === "function") {
+                const stmt = docs ? this.parseDocumented(docs) : this.parseStatement()
+                const declared = (stmt.type === "ExportStatement" ? stmt.declaration : stmt) as FunctionDeclaration
+                declared.attributes = attributes
                 stmt.line.start = start.line.start
                 stmt.column.start = start.column.start
                 return stmt
@@ -1542,10 +1694,15 @@ export class Parser {
         // Each line of an overload set is written with the name again; every
         // one of them is a node, so each can be pointed at and coloured.
         let written = target.base
+        // Those of the first line are the caller's to put there.
+        let docs: Docs | undefined
         while (true) {
             const head = this.parseFunctionHead()
             if (simpleName !== undefined && this.isOverloadContinuation(simpleName)) {
-                signatures.push({ ...this.headToSignature(head), name: written })
+                const signature: FunctionSignature = { ...this.headToSignature(head), name: written }
+                this.document(signature, docs, simpleName)
+                signatures.push(signature)
+                docs = this.parseDocs()
                 // As in TypeScript, every signature of an overload set agrees
                 // about `export` — the set is one declaration.
                 const nextExported = this.matchKeyword("export")
@@ -1558,12 +1715,14 @@ export class Parser {
             }
             const func = this.headToBody(head, start)
             if (simpleName !== undefined) {
-                return {
+                const declaration: FunctionDeclaration = {
                     type: "FunctionDeclaration", name: target.base, func,
                     signatures: signatures.length ? signatures : undefined,
                     implementationName: signatures.length ? written : undefined,
                     ...spanFrom(start, this.previous()),
                 }
+                this.document(declaration, docs, simpleName)
+                return declaration
             }
             if (isMethod) {
                 // `function T:m(a)` is `function T.m(self, a)`. The `self`
@@ -1586,11 +1745,12 @@ export class Parser {
     private isOverloadContinuation(name: string): boolean {
         const named = (offset: number): boolean =>
             this.peek(offset).type === "Identifier" && (this.peek(offset) as { value?: unknown }).value === name
-        if (this.checkKeyword("function")) return named(1)
+        const keyword = (offset: number, value: string): boolean =>
+            this.peek(offset).type === "Keyword" && (this.peek(offset) as { value?: unknown }).value === value
+        const at = this.docsLength()
+        if (keyword(at, "function")) return named(at + 1)
         // `export function f(...)` repeated: an exported overload set.
-        return this.checkKeyword("export") &&
-            this.peek(1).type === "Keyword" && (this.peek(1) as { value?: unknown }).value === "function" &&
-            named(2)
+        return keyword(at, "export") && keyword(at + 1, "function") && named(at + 2)
     }
 
     /** A mistake that does not stop the parse: refused outside recovery, where
@@ -1607,12 +1767,7 @@ export class Parser {
         this.record(error)
     }
 
-    /** `class Name extends Base <members> end`.
-     *
-     *  The body is a block like every other in tilua, closed by `end` — not a
-     *  brace-delimited list. Members are written the way the same thing is
-     *  written outside a class: a field like a field (`x: number`), a method
-     *  like a function (`function m() ... end`). */
+    /** `class Name extends Base { <members> }`. */
     private parseClassDeclaration(): ClassDeclaration {
         const start = this.current()
         const isAbstract = this.checkIdentifierValue("abstract")
@@ -1766,7 +1921,7 @@ export class Parser {
      *  field left half-written ends. */
     private atNextClassMember(): boolean {
         if (!this.recover || !this.onNewLine()) return false
-        if (this.checkKeyword("function") || this.startsClassModifier()) return true
+        if (this.checkKeyword("function") || this.startsClassModifier() || this.atDocs()) return true
         return this.checkType("Identifier") &&
             (this.punctuatorAt(1, "(") || this.punctuatorAt(1, ":") || this.operatorAt(1, "="))
     }
@@ -1791,6 +1946,16 @@ export class Parser {
     }
 
     private parseClassMember(): ClassMember | undefined {
+        const docs = this.parseDocs()
+        const member = this.parseUndocumentedClassMember()
+        if (member && docs) {
+            const name = member.type === "ClassConstructor" ? "constructor" : member.name.name
+            this.document(member.type === "ClassMethod" && member.signatures?.[0] || member, docs, name)
+        }
+        return member
+    }
+
+    private parseUndocumentedClassMember(): ClassMember | undefined {
         const start = this.current()
         // Every modifier is a soft keyword: `private: boolean`, `readonly = 1`
         // and `static()` still name a member. A word is a modifier only when
@@ -1941,23 +2106,32 @@ export class Parser {
         // bodyless heads for the same name, then the implementation.
         const signatures: FunctionSignature[] = []
         let written = memberName
+        // Those of the first line are the caller's to put there.
+        let docs: Docs | undefined
         while (true) {
             const head = this.parseFunctionHead()
             const skip = this.classOverloadContinuation(memberName.name, isStatic)
             if (skip !== undefined) {
                 if (!isStatic) bindThisParam(head.params, start)
-                signatures.push({ ...this.headToSignature(head), name: written })
-                for (let i = 0; i < skip; i++) this.advance()
+                const signature: FunctionSignature = { ...this.headToSignature(head), name: written }
+                this.document(signature, docs, memberName.name)
+                signatures.push(signature)
+                const name = this.cursor + skip
+                this.matchPunctuator(";")
+                docs = this.parseDocs()
+                while (this.cursor < name) this.advance()
                 written = this.parseIdentifier()
                 continue
             }
             const func = this.headToBody(head, start)
             if (!isStatic) bindThis(func, start)
-            return {
+            const method: ClassMember = {
                 type: "ClassMethod", name: memberName, isStatic, func,
                 signatures: signatures.length ? signatures : undefined,
                 ...spanFrom(start, this.previous()),
             }
+            this.document(method, docs, memberName.name)
+            return method
         }
     }
 
@@ -1970,6 +2144,7 @@ export class Parser {
     private classOverloadContinuation(name: string, isStatic: boolean): number | undefined {
         let offset = 0
         if (this.punctuatorAt(0, ";")) offset++
+        offset += this.docsLength(offset)
         let sawStatic = false
         while (true) {
             const t = this.peek(offset)
@@ -3074,7 +3249,7 @@ export class Parser {
 
     /** Does a `key: value` field, or a spread, start here? */
     private startsTableField(): boolean {
-        if (this.startsAccessorField()) return true
+        if (this.startsAccessorField() || this.atDocs()) return true
         const next = this.peek(1)
         const colon = next.type === "Punctuator" && (next as { value?: unknown }).value === ":"
         if (this.checkType("Identifier")) return colon
@@ -3091,6 +3266,19 @@ export class Parser {
     }
 
     private parseTableField(stop: () => boolean): TableField {
+        const docs = this.parseDocs()
+        const field = this.parseUndocumentedTableField(stop)
+        if (!docs) return field
+        if (field.type === "TableFieldSpread" || field.type === "TableFieldComputed") {
+            this.problemAt(docs as unknown as Token, `A ${field.type === "TableFieldSpread" ? "spread" : "computed key"} has no name to document`)
+        } else {
+            const key = field.type === "TableFieldShorthand" ? field.name : field.key
+            this.document(field, docs, key.type === "Identifier" ? key.name : key.value)
+        }
+        return field
+    }
+
+    private parseUndocumentedTableField(stop: () => boolean): TableField {
         if (this.startsAccessorField()) {
             const start = this.advance() as Token & { value: "get" | "set" }
             const keyTok = this.advance() as Token & { value?: unknown; raw?: string }
@@ -4324,7 +4512,20 @@ export class Parser {
 
         /** One member. In recovery, one that cannot be read is skipped up to
          *  the next, and the rest of the type is kept. */
+        let completed: TableTypeProperty | undefined
         const member = (): void => {
+            const docs = this.parseDocs()
+            const before = properties.length
+            const calls = callSignatures.length
+            undocumented()
+            if (!docs) return
+            const call = callSignatures[calls]
+            // Nothing added: it was the other half of an accessor.
+            const property = properties[before] ?? completed
+            if (call) this.document(call, docs, "this call signature")
+            else if (property) this.document(property, docs, "name" in property ? property.name : "")
+        }
+        const undocumented = (): void => {
             const propStart = this.current()
             if (this.checkPunctuator("[")) {
                 this.advance()
@@ -4363,6 +4564,7 @@ export class Parser {
                 const valueType: TypeNode = held ?? { type: "TypeReference", base: "unknown", typeArguments: [], ...spanFrom(propStart, propStart) } as TypeReference
                 const earlier = accessors.get(name)
                 if (earlier && earlier.accessor !== "both" && earlier.accessor !== kind) {
+                    completed = earlier
                     earlier.accessor = "both"
                     earlier.readonly = undefined
                     // The getter says what is read.
@@ -4421,7 +4623,7 @@ export class Parser {
             }
         }
         const nextMember = (): boolean =>
-            this.checkPunctuator(",") || this.checkPunctuator(";") || (this.onNewLine() && atKey())
+            this.checkPunctuator(",") || this.checkPunctuator(";") || (this.onNewLine() && (atKey() || this.atDocs()))
 
         while (!this.checkPunctuator("}") && !this.isAtEnd()) {
             const at = this.cursor
@@ -4639,8 +4841,8 @@ function describe(t: Token): string {
 /**
  * Like `parse`, but never throws on a syntax error: it records every error and
  * returns a best-effort AST. A broken expression becomes an `ErrorExpression`,
- * a broken field or argument is skipped to the next `,`, a missing `)`, `}`,
- * `then`, `do` or `end` is recorded and read past, and only what none of those
+ * a broken field or argument is skipped to the next `,`, a missing `)` or `}`
+ * is recorded and read past, and only what none of those
  * cover becomes an `ErrorStatement`. A malformed token (an unclosed string) is
  * an error too, and the rest of the file still lexes.
  *

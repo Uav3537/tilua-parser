@@ -9,6 +9,8 @@
 // `TypeAnalysis`.
 // ============================================================
 
+import type { Docs } from "./nodes"
+
 export type Type =
     | AnyType
     | UnknownType
@@ -142,10 +144,17 @@ export function returnedList(t: Type): Type {
     return tuple([t])
 }
 
+/** `docs` as a property to spread: absent where there is none. */
+export function documented(docs: Docs | undefined): { docs?: Docs } {
+    return docs ? { docs } : {}
+}
+
 export interface ObjectProperty {
     type: Type
     optional: boolean
     readonly?: boolean
+    /** What was written above it. Says nothing of the type. */
+    docs?: Docs
     /** A class member written `private`: reachable only from inside the class
      *  that declared it. `owner` is that class's node, compared by identity;
      *  `className` is how a diagnostic names it. Checked, never lowered.
@@ -304,9 +313,18 @@ export interface FunctionType {
     /** `<T = Instance>` — what a call uses for a parameter it is not given and
      *  cannot infer. */
     typeParamDefaults?: Record<string, Type>
+    /** `<T extends string>` — what each parameter written with a bound is held
+     *  to. Its `typeParam` nodes carry it too, but not where a class takes one
+     *  as its own argument (`() => Box<T>`). */
+    typeParamConstraints?: Record<string, Type>
+    /** The type arguments a call wrote out (`f<number>(x)`), on that call's own
+     *  copy of the signature. */
+    given?: readonly Type[]
     /** Set when the function was declared with an `x is T` / `asserts x` return. */
     predicate?: TypePredicate
     alias?: string
+    /** Of one signature among several, which a name's own cannot tell. */
+    docs?: Docs
 }
 
 /** A bound generic parameter (`T` inside `function f<T>(...)` or
@@ -717,10 +735,15 @@ export function substitute(t: Type, subst: Map<string, Type>): Type {
                 returns: substitute(t.returns, inner),
                 typeParams: t.typeParams,
                 typeParamDefaults: t.typeParamDefaults,
+                ...(t.typeParamConstraints ? {
+                    typeParamConstraints: Object.fromEntries(Object.entries(t.typeParamConstraints)
+                        .map(([name, bound]) => [name, substitute(bound, inner)])),
+                } : {}),
                 predicate: t.predicate && {
                     ...t.predicate,
                     type: t.predicate.type && substitute(t.predicate.type, inner),
                 },
+                ...documented(t.docs),
             }
         }
         case "union":
@@ -2366,6 +2389,21 @@ function briefConstraint(t: Type): string {
     return formatType(t)
 }
 
+/** The first type argument a call wrote out that its parameter's constraint
+ *  does not allow: `f<5>(x)` of an `f<T extends string>`. */
+export function brokenTypeArgument(f: FunctionType, reduce: (t: Type) => Type): { index: number; given: Type; constraint: Type } | undefined {
+    if (!f.given?.length || !f.typeParams) return undefined
+    const known = new Map(f.given.map((t, i): [string, Type] => [f.typeParams![i], t]))
+    for (const [index, given] of f.given.entries()) {
+        const written = f.typeParamConstraints?.[f.typeParams[index]]
+        const constraint = written && reduce(substitute(written, known))
+        // One naming a parameter still to be inferred is checked with it.
+        if (!constraint || containsTypeParam(constraint) || containsTypeParam(given)) continue
+        if (!isAssignable(given, constraint)) return { index, given, constraint }
+    }
+    return undefined
+}
+
 /** Every named type parameter a type mentions that carries a constraint. */
 function collectTypeParams(t: Type | undefined, out: Map<string, Type>, seen = new Set<Type>()): void {
     if (!t || seen.has(t)) return
@@ -2581,6 +2619,7 @@ export function mergeObjectMembers(types: readonly Type[]): ObjectType | undefin
                     type: intersection([existing.type, property.type]),
                     optional: existing.optional && property.optional,
                     readonly: existing.readonly || property.readonly,
+                    ...documented(existing.docs ?? property.docs),
                 }
                 : property)
         }

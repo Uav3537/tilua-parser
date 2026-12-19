@@ -24,6 +24,7 @@ export {
     readDirectives, directivesOf, applyDirectives, UNUSED_EXPECT_ERROR, UNUSED_EXPECT_WARNING,
     type Directive, type DirectiveKind, type Directives, type DirectiveOutcome,
 } from '@ast/directives'
+export { writtenParams, type Documented } from '@ast/docs'
 export * from './project'
 export { isModuleLibrary, libraryGlobals, libraryExportedValues, libraryExportedTypes, libraryTypeNames } from '@ast/libraryModules'
 // Writing Luau as text, and the questions a lowering plugin asks of a type —

@@ -9,7 +9,7 @@ import { join, resolve, sep } from "node:path"
 import {
     findConfig, loadConfig, resolveTypeLibraries, libraryModuleIndex, libraryGlobals, isModuleLibrary, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives,
-    type ProjectHost, type ModuleExports, type GenericForStatement,
+    type Docs, type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
     union, difference, literal, unknownType, numberType, nilType,
 } from "../src/index.js"
@@ -3183,7 +3183,7 @@ function g() {
         [emptyBranch.bindings.active, emptyBranch.bindings.picked, emptyBranch.bindings.shape, emptyBranch.bindings.mixed,
             emptyBranch.bindings.maybe, emptyBranch.bindings.names, emptyBranch.bindings.keyed],
         ["string[]", "string[]", "{ x: number } | {}", "1 | unknown[]",
-            "readonly [\"KJ\"] | []", "[\"Sans\", \"Asgore\", \"KJ\"] | [\"Sans\", \"Asgore\"]", "[\"Sans\" | \"Asgore\" | \"KJ\", \"Sans\" | \"Asgore\" | \"KJ\", \"Sans\" | \"Asgore\" | \"KJ\"] | [\"Sans\" | \"Asgore\" | \"KJ\", \"Sans\" | \"Asgore\" | \"KJ\"]"])
+            "readonly [\"KJ\"] | []", "[\"Sans\", \"Asgore\", \"KJ\"] | [\"Sans\", \"Asgore\"]", "[\"Sans\", \"Asgore\", \"KJ\"] | [\"Sans\", \"Asgore\"]"])
     // A literal written into a table or array widens; a value read into one
     // keeps its type, as in TypeScript.
     const kept = analyze([
@@ -3196,7 +3196,7 @@ function g() {
     check("literals: a value read into a table keeps its type, a written one widens",
         [kept.bindings.row, kept.bindings.pair, kept.bindings.rows],
         ["{ key: \"Sans\", list: string[], n: number, nested: { k: \"Sans\" }, s: string }",
-            "\"Sans\"[]", "[{ Img: string, Key: \"Sans\" | \"Asgore\" }, { Img: string, Key: \"Sans\" | \"Asgore\" }]"])
+            "\"Sans\"[]", "[{ Img: string, Key: \"Sans\" }, { Img: string, Key: \"Asgore\" }]"])
     check("spread: tuples make a tuple, one per way a union goes",
         [emptyBranch.bindings.copy, emptyBranch.bindings.around, emptyBranch.bindings.loose],
         ["[\"Sans\", \"Asgore\"]", "[number, \"Sans\", \"Asgore\", string]", "string[]"])
@@ -6033,7 +6033,7 @@ function g() {
         errorsOf("const xs = [1, 2] as const\ndeclare ys: readonly string[]\nfor (const [i, v] of ipairs(xs)) { const n: 1 | 2 = v }\nfor (const [i, v] of pairs(ys)) { const s: string = v }\nconst u: string[] = unpack(ys)\nconst c = table.concat(ys, \",\")\nconst n = table.getn(ys)"),
         errorsOf("declare ys: readonly string[]\ntable.insert(ys, \"a\")"),
         errorsOf("const xs = [1, 2] as const\nfor (const x of xs) { const s: string = x }"),
-    ], [[], ["No overload matches this call"], ["Type '1 | 2' is not assignable to 'string'"]])
+    ], [[], ["Argument of type 'readonly string[]' is not assignable to parameter of type 'any[]'"], ["Type '1 | 2' is not assignable to 'string'"]])
 }
 
 // TypeScript's spellings of `~=`, `==`, `and`, `or` and `not`: said, and read as meant.
@@ -6153,7 +6153,118 @@ function g() {
         bindingOf("declare xs: [string, number][]\nconst r = xs:map(([k, v]) => v)", "r"),
         bindingOf("declare xs: [string, number][]\nconst r = xs:map(e => [e[1], e[2]])", "r"),
         bindingOf("const r = [1, \"x\"] as const\nconst m = r:map(v => tostring(v))", "m"),
-    ], ["[\"hp\" | \"mp\", \"hp\" | \"mp\"]", "number[]", "[string, number][]", "[string, string]"])
+    ], ["[\"hp\", \"mp\"]", "number[]", "[string, number][]", "[string, string]"])
+
+    const C = "const C = [\"a\", \"b\"] as const\n"
+    check("map: a callback is read for each place of a tuple", [
+        bindingOf(C + "declare get: <T>(name: string) => T\nconst r = C:map(c => [c, get<number>(c)])", "r"),
+        bindingOf("const o = { hp: 1, name: \"x\" }\nconst r = o:entries():map(([k, v]) => [k, v]):fromEntries()", "r"),
+        bindingOf(C + "const r = C:map(c => { const k = c\n if (k == \"a\") { return { A: k } }\n return { B: k } })", "r"),
+        bindingOf(C + "const r = C:map(x => C:map(y => [x, y]))", "r"),
+        bindingOf("declare t: [\"a\", ...(\"b\")[]]\nconst r = t:map(v => [v, 1])", "r"),
+        // Not one place each: an annotated callback, and a list of any length.
+        bindingOf(C + "const r = C:map((c: string) => [c, 1])", "r"),
+        bindingOf("declare xs: (\"a\" | \"b\")[]\nconst r = xs:map(v => [v, 1])", "r"),
+    ], [
+        "[[\"a\", number], [\"b\", number]]",
+        "{ hp: number, name: string }",
+        "[{ A: \"a\" }, { B: \"b\" }]",
+        "[[[\"a\", \"a\"], [\"a\", \"b\"]], [[\"b\", \"a\"], [\"b\", \"b\"]]]",
+        "[[\"a\", number], ...[\"b\", number][]]",
+        "[[string, number], [string, number]]",
+        "[\"a\" | \"b\", number][]",
+    ])
+    check("map: its callback's parameter still shows any element, and errors are said once", [
+        bindingOf(C + "const r = C:map(c => [c, 1])", "c"),
+        errorsOf(C + "const r = C:map(c => [c, c.nope])").length,
+    ], ["\"a\" | \"b\"", 1])
+    const READ = "declare xs: (string | number)[]\ndeclare ns: number[]\ndeclare isS: (v: unknown) => v is string\n" + C
+    const readsAs = (code: string): string => {
+        const errors = errorsOf(READ + "const r = " + code)
+        return errors.length ? errors.join("; ") : bindingOf(READ + "const r = " + code, "r")
+    }
+    check("arrays: what JavaScript's methods answer, typed as TypeScript types them", [
+        readsAs("xs:find(isS)"),
+        readsAs("xs:findLast(v => typeof v == \"string\")"),
+        readsAs("ns:reduce((a, b) => a + b)"),
+        readsAs("ns:reduce((t, n) => t + tostring(n), \"\")"),
+        readsAs("ns:reduceRight((a, b) => a - b)"),
+        readsAs("ns:reduce<string[]>((a, b) => a, [])"),
+        readsAs("ns:map((v, i, all) => all.length)"),
+        readsAs("ns:flatMap(v => [v, \"a\"])"),
+        readsAs("ns:flatMap(v => ({ a: v }))"),
+        readsAs("ns:splice(1, 1, 5)"),
+        readsAs("ns:at(-1)"),
+        readsAs("ns:toSorted():toReversed():fill(0)"),
+        readsAs("(\"abc\"):charAt(1)"),
+    ], [
+        "string | nil",
+        "string | nil",
+        "number",
+        "string",
+        "number",
+        "string[]",
+        "number[]",
+        "(number | string)[]",
+        "{ a: number }[]",
+        "number[]",
+        "number | nil",
+        "number[]",
+        "string",
+    ])
+    check("standard library: what can be known of a call is", [
+        readsAs("os.date()"),
+        readsAs("os.date(\"*t\").year"),
+        readsAs("coroutine.wrap<[number], string>((a: number) => \"x\")"),
+        readsAs("coroutine.wrap(() => 1)()"),
+        readsAs("coroutine.yield<number>()"),
+        readsAs("rawget({ a: 1 }, \"a\")"),
+        readsAs("rawget({ a: 1 }, \"b\")"),
+        readsAs("rawget(ns, 1)"),
+        readsAs("next({ a: 1 })"),
+        readsAs("next(ns)"),
+        readsAs("next({})"),
+        readsAs("unpack(C)"),
+        readsAs("unpack(ns, 1, 2)"),
+    ], [
+        "string",
+        "number",
+        "(number) => string",
+        "unknown",
+        "number",
+        "number | nil",
+        "unknown",
+        "number | nil",
+        "[\"a\", number] | nil",
+        "[number, number] | nil",
+        "[unknown, unknown] | nil",
+        "[\"a\", \"b\"]",
+        "number[]",
+    ])
+    check("type arguments: one its constraint does not allow is reported there", [
+        errorsOf("declare f: <T extends string>(x: T) => T\nconst r = f<5>(\"a\")"),
+        errorsOf("declare class Box<T extends string = string> { Value: T }\ndeclare f: <T extends string = string>(x: number) => Box<T>\nconst r = f<5>(1)"),
+        errorsOf("declare f: <T extends string>(x: T) => T\nconst r = f<\"a\" | \"b\">(\"a\")"),
+        errorsOf("declare f: <T, K extends keyof T>(x: T, k: K) => T[K]\nconst r = f<{ a: number }, \"b\">({ a: 1 }, \"b\")"),
+    ], [["Type '5' does not satisfy the constraint 'string'"], ["Type '5' does not satisfy the constraint 'string'"], [], ["Type '\"b\"' does not satisfy the constraint '\"a\"'"]])
+    check("type arguments: `typeof` in a call's reads the value it names", [
+        bindingOf("const o = { hp: 1 }\ndeclare get: <T>() => T\nconst r = get<typeof o>()", "r"),
+        bindingOf("const o = { hp: 1 }\ndeclare g: { get: <T>(self: unknown) => T }\nconst r = g:get<keyof typeof o>()", "r"),
+    ], ["{ hp: number }", "\"hp\""])
+    check("every: a guard every element passes narrows the list", [
+        bindingOf(READ + "if (xs:every(isS)) { const q = xs }", "q"),
+        bindingOf("declare rs: readonly (string | number)[]\nif (rs:every(v => typeof v == \"string\")) { const q = rs }", "q"),
+    ], ["string[]", "readonly string[]"])
+    check("overloads: the one signature the arguments' number fits is explained", [
+        errorsOf(READ + "ns:reduce<string[]>((a, b) => 1, [])")[0]?.startsWith("Argument of type"),
+        errorsOf(READ + "ns:reduce((a, b) => \"x\")")[0]?.startsWith("Argument of type"),
+        errorsOf("function f<T>(g: (x: T) => T, i: T[]): T[] { return i }\nconst z = f<string | number>(a => a, [])"),
+    ], [true, true, []])
+    check("flat: one level of lists is taken away", [
+        bindingOf("const r = [[1], [2, 3]]:flat()", "r"),
+        bindingOf("declare xs: (number | string[])[]\nconst r = xs:flat()", "r"),
+        bindingOf("declare xs: number[][][]\nconst r = xs:flat()", "r"),
+    ], ["number[]", "(number | string)[]", "number[][]"])
 }
 
 {
@@ -6568,6 +6679,214 @@ function g() {
         const r = analyze(`import { z } from "./local"`, { local: `export const z = 1` })
         check("module library: a module of the project of that name comes first", [r.messages, r.typeOf("z")], [[], "1"])
     }
+}
+
+// --- documentation: `@desc`, `@param`, `@returns`, `@deprecated` -------
+{
+    const errorsOf = (code: string): string[] => parseWithRecovery(code).errors.map(e => e.message)
+    const refuses = (code: string): boolean => {
+        try { parse(code); return false } catch { return true }
+    }
+    const f = "\nfunction f(a: number) {}"
+    check("docs: each tag needs what follows it", [
+        errorsOf(`@desc${f}`), errorsOf("@desc const x = 1"), errorsOf(`@returns${f}`), errorsOf(`@param a${f}`),
+        errorsOf(`@param --x${f}`), errorsOf(`@param${f}`), errorsOf(`@deprecated a b${f}`), errorsOf(`@deprecated a.${f}`),
+    ], [
+        ["Expected '--' after '@desc', got 'function' (1:6)"], ["Expected '--' after '@desc', got 'const' (1:7)"],
+        ["Expected '--' after '@returns', got 'function' (1:9)"], ["Expected '--' after '@param a', got 'function' (1:9)"],
+        ["Expected a parameter name after '@param', got '--' (1:8)"], ["Expected a parameter name after '@param', got 'function' (1:7)"],
+        ["Expected '--' after '@deprecated a', got 'b' (1:15)"], ["Expected a name after '.', got 'function' (1:15)"],
+    ])
+    check("docs: parameters, duplicates and what takes none", [
+        errorsOf(`@param b --x${f}`), errorsOf(`@desc --1\n@desc --2${f}`), errorsOf(`@param a --1\n@param a --2${f}`),
+        errorsOf("interface A {\n@param a --x\nget n(): number\n}"), errorsOf("@desc --x\nconst { a } = t"), errorsOf("@desc --x\nprint(1)"),
+    ], [
+        ["'f' has no parameter named 'b' (1:8)"], ["Duplicate '@desc' (2:1)"], ["Duplicate '@param a' (2:1)"],
+        ["'@param' can only describe a function (2:1)"], ["A destructuring declares no single name to document (1:1)"],
+        ["Documentation goes above a 'const', 'let', 'function', 'class', 'type', 'interface', 'declare' or a member, got 'print' (2:1)"],
+    ])
+    check("docs: the compiler refuses what the editor reports", [refuses(`@desc${f}`), refuses(`@param b --x${f}`), refuses(`@deprecated${f}`)], [true, true, false])
+    const read = (code: string): unknown => {
+        const statement = parse(code).body.statements[0]
+        const { description, params, returns, deprecated } = (statement as { docs?: Docs }).docs!
+        return [description, params.map(p => [p.name.name, p.description]), returns?.description, deprecated?.replacement?.map(n => n.name), deprecated?.reason]
+    }
+    check("docs: what is read", [
+        read("@desc--a\n@param a --[[ b ]]\n@returns --c\n@deprecated task.wait --d\nconst f = (a: number) => a"),
+        read("@desc --[==[\n    one\n      two\n\n    three\n]==]\nlet x = 1"),
+        read("@desc --\nlet x = 1"),
+    ], [["a", [["a", "b"]], "c", ["task", "wait"], "d"], ["one\n  two\n\nthree", [], null, null, null], ["", [], null, null, null]])
+    {
+        const set = parse("@desc --1\nexport function f(a: string): string\n@desc --2\nexport function f(a: any): any { return a }").body.statements[0] as any
+        check("docs: each line of an overload set has its own",
+            [set.declaration.signatures[0].docs.description, set.declaration.docs.description], ["1", "2"])
+        const attributed = parse("@native\n@desc --x\nexport function f() {}").body.statements[0] as any
+        check("docs: beside an attribute, above 'export'", [attributed.declaration.attributes, attributed.declaration.docs.description], [["native"], "x"])
+    }
+
+    /** Each module's problems: where, what, and the change offered. */
+    const library = parse([
+        "declare task: { wait: (n?: number) => number }",
+        "@deprecated task.wait --Slow", "declare function wait(n?: number): number",
+        "@deprecated", "declare function over(a: string): string", "declare function over(a: number): number",
+    ].join("\n"))
+    const project = (files: Record<string, string[]>): Record<string, unknown[]> => {
+        const found = new Map<string, { module: ReturnType<typeof analyzeModule>; scopes: ReturnType<typeof analyzeScopes> }>()
+        const moduleOf = (name: string): ReturnType<typeof analyzeModule> => {
+            const known = found.get(name)
+            if (known) return known.module
+            const program = parse(files[name].join("\n"))
+            const scopes = analyzeScopes(program, { builtinGlobals: libraryGlobals([library]) })
+            const module = analyzeModule(program, scopes, {
+                libs: [library], reportUnknownTypes: true,
+                resolveModule: s => (files[s] ? moduleOf(s).exports : undefined),
+            })
+            found.set(name, { module, scopes })
+            return module
+        }
+        return Object.fromEntries(Object.keys(files).map(name => [name, moduleOf(name).check().diagnostics.map(d => [
+            d.node.line.start, d.severity ?? "error", d.message,
+            ...(d.fix && "replace" in d.fix ? [d.fix.replace, ...(d.fix.import ? [d.fix.import.from] : [])] : []),
+        ])]))
+    }
+    check("docs: a use of what is deprecated, and what may stand in for it", project({
+        a: [
+            "@deprecated neu", "export function old(a: number): number { return old(a) }",
+            "export function neu(a: number, b?: number): number { return a }",
+            "@deprecated other", "export const C = 1", "export const other = 2",
+            "@deprecated text", "export function q(a: number): number { return a }",
+            "export function text(a: string): number { return 1 }",
+            "old(1)", "const t = { old }", "print(C)", "q(1)", "export { old as renamed }",
+            "function g(neu: number) { return old(neu) }",
+        ],
+        b: ["import { old } from \"a\"", "import { C, other as o } from \"a\"", "import * as A from \"a\"", "old(1)", "print(C)", "A.old(1)"],
+        c: ["wait(1)", "over(\"x\")", "over(1)", "@deprecated nope", "const z = 1", "@deprecated task.nope", "const y = 1"],
+    }), {
+        a: [
+            [10, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+            [11, "warning", "'old' is deprecated; use 'neu' instead", "old: neu"],
+            [15, "warning", "'old' is deprecated; use 'neu' instead"],
+            [13, "warning", "'q' is deprecated; use 'text' instead"],
+            [12, "warning", "'C' is deprecated; use 'other' instead", "other"],
+        ],
+        b: [
+            [6, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+            [4, "warning", "'old' is deprecated; use 'neu' instead", "neu", "a"],
+            [5, "warning", "'C' is deprecated; use 'other' instead", "o"],
+        ],
+        c: [
+            [4, "error", "Cannot find name 'nope'"], [6, "error", "'task' has no member 'nope'"],
+            [1, "warning", "'wait' is deprecated; use 'task.wait' instead", "task.wait"],
+            [2, "warning", "'over' is deprecated"],
+        ],
+    })
+    check("docs: members, inherited and mapped ones included", project({ m: [
+        "class A {", "@deprecated neu", "old(): number { return 1 }", "neu(): number { return this:old() }", "}",
+        "interface P { neu: number }", "interface Q extends P {", "@deprecated neu", "old: number", "}",
+        "declare q: Q", "declare p: Partial<Q>", "print(q.old)", "print(p.old)", "const { old } = q",
+        "type F = (a: number) => void", "@param b --x", "declare f: F", "@returns --x", "const n = 1",
+    ] }).m, [
+        [4, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+        [13, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+        [14, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+        [15, "warning", "'old' is deprecated; use 'neu' instead", "neu: old"],
+        [17, "error", "'f' has no parameter named 'b'"], [19, "error", "'@returns' can only describe a function"],
+    ])
+    check("docs: types and object literals, what can be written", [
+        errorsOf("@desc --x\nexport type A = number"), errorsOf("@desc --x\ninterface A {}"), errorsOf("@desc --x\nexport default abstract class A {}"),
+        errorsOf("@desc --x\ndeclare class A {}"), errorsOf("@param a --x\n@returns --y\ntype F = (a: number) => void"),
+        errorsOf("const t = {\n@desc --x\na: 1,\n@param n --x\nm(n: number) {},\n@desc --x\nget g(): number { return 1 },\n@desc --x\nt\n}"),
+        errorsOf("@param a --x\nclass A {}"), errorsOf("@returns --x\ninterface A {}"), errorsOf("@param b --x\ntype F = (a: number) => void"),
+        errorsOf("const t = {\n@desc --x\n...u\n}"), errorsOf("const t = {\n@desc --x\n[k]: 1\n}"), errorsOf("const t = {\n@param b --x\nm(n: number) {}\n}"),
+        errorsOf("@desc --x\ndeclare metatable string: { __index: {} }").length, errorsOf("@desc --x\nexport default 1").length,
+    ], [
+        [], [], [], [], [], [],
+        ["'@param' can only describe a function (1:1)"], ["'@returns' can only describe a function (1:1)"], ["'F' has no parameter named 'b' (1:8)"],
+        ["A spread has no name to document (2:1)"], ["A computed key has no name to document (2:1)"], ["'m' has no parameter named 'b' (2:8)"], 1, 1,
+    ])
+    check("docs: deprecated types", project({
+        a: [
+            "@deprecated New", "export type Old = { n: number, next?: Old }", "export type New = { n: number, next?: New }",
+            "@deprecated Text", "export interface Id { n: number }", "export type Text = string",
+            "@deprecated", "export class K {}", "@deprecated nope", "export type Z = 1",
+            "const x: Old = { n: 1 }", "function g<Old>(a: Old, b: Id) {}", "const k: K = K.new()", "class L extends K {}",
+            "type M = { [Id in \"a\"]: Id }", "export default class D {}",
+        ],
+        b: ["import { Old, K as J } from \"a\"", "import * as A from \"a\"", "let o: Old[] = []", "let p: A.Old | nil = nil", "let j: J | nil = nil"],
+        c: ["import { Old } from \"a\"", "type New = 1", "let o: Old | nil = nil"],
+        d: ["export { Old as Older } from \"a\""],
+        e: ["import { Older } from \"d\"", "let o: Older | nil = nil"],
+    }), {
+        a: [
+            [9, "error", "Cannot find name 'nope'"],
+            [11, "warning", "'Old' is deprecated; use 'New' instead", "New"],
+            [12, "warning", "'Id' is deprecated; use 'Text' instead"],
+            [13, "warning", "'K' is deprecated"], [13, "warning", "'K' is deprecated"], [14, "warning", "'K' is deprecated"],
+        ],
+        b: [
+            [3, "warning", "'Old' is deprecated; use 'New' instead", "New", "a"],
+            [4, "warning", "'A.Old' is deprecated; use 'New' instead", "A.New"],
+            [5, "warning", "'J' is deprecated"],
+        ],
+        c: [[3, "warning", "'Old' is deprecated; use 'New' instead"]],
+        d: [],
+        e: [[2, "warning", "'Older' is deprecated; use 'New' instead"]],
+    })
+    check("docs: members of an object literal", project({ m: [
+        "const t = {", "@deprecated neu", "old(): number { return 1 },", "neu(): number { return this:old() },",
+        "@deprecated", "n: 1,", "@deprecated nope", "z: 2,", "@param q --x", "f: g,", "}", "function g(a: number) {}",
+        "t:old()", "print(t.n)", "const u = { ...t }", "print(u.n)", "const { n } = t",
+        "const same = { @deprecated", "a: 1, b: (): number => same.a }",
+    ] }).m, [
+        [7, "error", "Cannot find name 'nope'"], [9, "error", "'f' has no parameter named 'q'"],
+        [4, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+        [13, "warning", "'old' is deprecated; use 'neu' instead", "neu"],
+        [14, "warning", "'n' is deprecated"], [16, "warning", "'n' is deprecated"], [17, "warning", "'n' is deprecated"],
+        [19, "warning", "'a' is deprecated"],
+    ])
+    {
+        const { program, directives } = parseWithRecovery("@deprecated\nfunction old() {}\n--@tilua-expect-warning\nold()\n--@tilua-ignore\nold()\nold()")
+        const { diagnostics } = analyzeTypes(program, analyzeScopes(program))
+        const { kept, unusedExpectWarnings } = applyDirectives(directives, diagnostics, d => d.node.line.start, d => d.severity === "warning")
+        check("docs: '--@tilua-expect-warning' answers a deprecated use", [kept.map(d => d.node.line.start), unusedExpectWarnings.length], [[7], 0])
+        const renamed = analyzeScopes(parse("@param a --x\n@deprecated g\nfunction f(a: number) {}\nfunction g() {}"))
+        check("docs: the names tags write reach their bindings, as no use of them",
+            [...renamed.bindings.values()].filter(b => b.docReferences).map(b => [b.name, b.docReferences!.length, b.references.length]), [["g", 1, 0], ["a", 1, 0]])
+    }
+}
+
+// --- `end` is a name, as it is in TypeScript ----------------------------
+{
+    const source = [
+        "type Range = { start: number, end: number }",
+        "const end = 3",
+        "const range: Range = { start: 1, end }",
+        "const { end: last } = range",
+        "function size(start: number, end: number): number { return end - start }",
+        "class Span { end: number = 1",
+        "stop() { return this.end } }",
+        "print(range.end, last, size(1, end), range?.end)",
+    ].join("\n")
+    const { program, errors } = parseWithRecovery(source)
+    const { diagnostics } = analyzeTypes(program, analyzeScopes(program))
+    check("'end' is a name like any other", [errors, diagnostics.map(d => d.message)], [[], []])
+}
+
+// --- what answers an object where Luau answers several values ------------
+{
+    const messages = (code: string): string[] => {
+        const program = parse(code)
+        return analyzeTypes(program, analyzeScopes(program)).diagnostics.map(d => d.message)
+    }
+    check("standard library: string.find and loadstring answer objects", messages([
+        "const found = string.find(\"key=1\", \"(%a+)=\")",
+        "if (found) { const at: number = found.first + found.last",
+        "const word: string | nil = found.captures[1] }",
+        "const same = (\"abc\"):find(\"b\")",
+        "if (same) { const { first, last } = same }",
+        "const chunk = loadstring(\"return 1\")",
+        "if (chunk.success) { chunk.data() } else { const why: string = chunk.error }",
+    ].join("\n")), [])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

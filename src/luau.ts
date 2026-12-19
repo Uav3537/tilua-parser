@@ -7,8 +7,8 @@
  * Nothing here parses or runs Luau.
  */
 
-/** Luau's reserved words. tilua reserves most of them too — `local` is the
- *  exception, so a tilua name can still be one of these. */
+/** Luau's reserved words. tilua reserves most of them too — `local` and
+ *  `end` are the exceptions, so a tilua name can still be one of these. */
 export const LUAU_KEYWORDS: ReadonlySet<string> = new Set([
     "and", "break", "do", "else", "elseif", "end", "false", "for", "function", "if", "in",
     "local", "nil", "not", "or", "repeat", "return", "then", "true", "until", "while",

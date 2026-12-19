@@ -235,7 +235,8 @@ class Dog extends Animal {
 The parentheses are not decoration: `f {}` is a call with a table argument, so
 without them `if ready { ... }` would be a call of `ready` followed by a block.
 
-There is no `end` in tilua, and `then` is not a word it knows.
+There is no `end` in tilua — it is a name like any other, `range.end` — and
+`then` is not a word it knows.
 
 **One statement instead of a block** — an `if`, an `elseif`, an `else`, a
 `while` or a `for` may be written with the single statement it does, no braces,
@@ -410,7 +411,14 @@ array's keys are optional, and a plain `string` key makes an indexer. So
 `stats:entries():map(([k, v]) => [k, v * 2]):fromEntries()` is the stats
 doubled, as typed as they were: a destructured callback parameter takes its
 type from the call, a list a callback returns where the call reads its result
-from is the tuple it is, and `map` keeps a tuple's length. A table's are `keys`, `values` and `entries`, which answer a tuple
+from is the tuple it is, and `map` keeps a tuple's length and what each place
+holds — a callback written in the call is read once for each element, so
+`["a", "b"] as const` mapped with `v => [v, 1]` is `[["a", number], ["b",
+number]]`. `flat` takes one level of lists away. `find`, `findLast` and `filter`
+given a guard answer what it lets through, and `every` given one narrows the
+list. `reduce` with no initial value starts from the first element, and is an
+error on an empty array when it runs. `fill` and `splice` change the array;
+`toSorted` and `toReversed` do not. A table's are `keys`, `values` and `entries`, which answer a tuple
 in the order the table's type wrote its members, not `string[]` as
 JavaScript's `Object.keys` does; the analyzer supplies that order as
 `ObjectKeys<T>`, `ObjectValues<T>` and `ObjectEntries<T>`. `ClassName<T>`
@@ -979,7 +987,7 @@ function type only where as many are wanted — `() => ...[A, B]` is no
 reads `R` as the list of what `f` returns.
 
 Where Luau answers several values — `pcall`, `string.find`, a Roblox method
-such as `FindPartOnRay` — the type library puts a function of its own in
+such as `WorldToScreenPoint` — the type library puts a function of its own in
 place of that global or method, which answers one value, as its type says. A
 signal's `Wait` is the value the signal hands over, and an array only when it
 hands over several. A tuple may end in a rest, `[string, ...number[]]`: that
@@ -1409,6 +1417,48 @@ straight into an annotation (`const s: Shape = { ..., typo: 1 }`) too. A value
 that already has a type of its own keeps it exactly: `{ ... } as const
 satisfies T` stays readonly and literal. `as` reinterprets instead of
 checking, and compiled code keeps neither.
+
+**Documentation** — tags above a declaration, where TypeScript has JSDoc. Each
+is syntax, and its text is the comment after it:
+
+```luau
+@desc --Adds two numbers.
+@param a --The first number
+@param b --The second number
+@returns --The sum
+@deprecated addAll --It takes any number of them
+export function add(a: number, b: number): number { return a + b }
+
+interface Options {
+    @desc --[==[
+        Seconds to wait.
+        Markdown, over as many lines as it needs.
+    ]==]
+    timeout?: number
+}
+```
+
+They go above a `const`, a `let`, a `function` — each signature of an overload
+set has its own — a `class`, a `type`, an `interface`, a `declare`, and a
+member of a class, an interface, an object type or an object literal; above
+`export`, and in any order with an attribute such as
+`@native`. A tag takes one line, its comment `--` or a long one. `@desc`,
+`@param` and `@returns` need the comment: without it, `Expected '--' after
+'@desc', got 'function'`. `@param` names a parameter the function has, a rest
+one without its dots; a destructured one has no name to give. Nothing of any of
+them is compiled.
+
+`@deprecated` takes what to use instead — a name in scope, `task.wait`, or on
+a member another member — and why, both optional. Each use is then a warning,
+`'add' is deprecated; use 'addAll' instead`; an import, an export and the
+declaration itself are no use. Of an overload set it is the signature a call
+picks that counts. Where the replacement is of a type that fits, the
+diagnostic's `fix` says how to write it; for a type, where it is the same type
+by another name.
+
+In the tree they are a node's `docs`. `TypeAnalysis.docsOf` gives a name's
+wherever it was declared and `typeDocsOf` a type's, an `ObjectProperty` and an overload's `FunctionType`
+carry their own, `ModuleExports.docsOf` an exported name's, and an `ExportedType` its own.
 
 **Undeclared names** — `analyzeScopes(program, { builtinGlobals, reportUndeclared: true })`
 reports each read of a name nothing declares: "Cannot find name 'x'". A global
