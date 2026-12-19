@@ -9,7 +9,7 @@ import type {
 import { LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeScopes"
 import { checkDocs, DocsIndex, type DocsContext, type NamedType } from "./checkDocs"
 import { docsOfAll } from "./docs"
-import { preludeProgram } from "./prelude"
+import { intrinsicDocs, preludeProgram } from "./prelude"
 import { standardLibrary } from "./standardLibrary"
 import { isModuleLibrary, libraryExportedTypes, libraryExportedValues, libraryTypeNames } from "./libraryModules"
 import {
@@ -2058,7 +2058,8 @@ class TypeAnalyzer {
     }
 
     private typeDocs(name: string): Docs | undefined {
-        return this.aliasDefs.has(name) ? this.aliasDefs.get(name)!.docs : this.importedTypes.get(name)?.docs
+        if (this.aliasDefs.has(name)) return this.aliasDefs.get(name)!.docs
+        return this.importedTypes.has(name) ? this.importedTypes.get(name)!.docs : intrinsicDocs(name)
     }
 
     private typeNamed(name: string): NamedType | undefined {

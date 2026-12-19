@@ -11,7 +11,7 @@ import {
     parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives,
     type Docs, type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
-    union, difference, literal, unknownType, numberType, nilType,
+    union, difference, literal, unknownType, numberType, nilType, PRELUDE_SOURCE,
 } from "../src/index.js"
 
 const ROOT = resolve("/tilua-project")
@@ -2859,6 +2859,35 @@ function g() {
     check("prelude: utility types are built in", [utilities.errors, utilities.bindings.p, utilities.bindings.o, utilities.bindings.r, utilities.bindings.n, utilities.bindings.t], [
         [], "{ id: number, name: string }", "{ id: number, name: string }", "{ a: number, b: number }", "string", "number",
     ])
+    const language = parse(PRELUDE_SOURCE)
+    const undocumented = language.body.statements.flatMap(statement => {
+        if (statement.type === "TypeAliasStatement") return statement.docs?.description ? [] : [statement.name.name]
+        const lines: string[] = []
+        const visit = (node: unknown): void => {
+            if (!node || typeof node !== "object") return
+            const { type, key, docs, valueType } = node as { type?: string; key?: { name?: string }; docs?: Docs; valueType?: unknown }
+            if (type === "TableTypeProperty") {
+                if (key?.name === "__index") visit(valueType)
+                else if (!docs?.description) lines.push(key?.name ?? "?")
+                return
+            }
+            Object.values(node).forEach(visit)
+        }
+        visit(statement)
+        return lines
+    })
+    check("prelude: every type and method is documented", undocumented, [])
+    const tagged = analyzeTypes(language, analyzeScopes(language)).diagnostics.filter(d => /parameter named|'@/.test(d.message))
+    check("prelude: its '@param's name parameters there are", tagged.map(d => d.message), [])
+    const documentedTypes = (code: string, ...names: string[]): (string | undefined)[] => {
+        const program = parse(code)
+        const types = analyzeTypes(program, analyzeScopes(program))
+        return names.map(name => types.typeDocsOf(name)?.description?.split(/[:.]/)[0])
+    }
+    check("prelude: what the analyzer supplies is documented too, until a file declares it", [
+        documentedTypes("const x = 1", "Exclude", "ObjectKeys", "Partial", "Nothing"),
+        documentedTypes("type Exclude<T, U> = T\n@desc --Mine\ntype Partial<T> = T", "Exclude", "Partial"),
+    ], [["`T` without what is a `U`", "The keys of the object `T`, as a tuple in the order they were written", "`T` with every member optional", undefined], [undefined, "Mine"]])
     const signatures = analyze([
         "declare function f(x: number, y?: string): boolean",
         "const r: ReturnType<typeof f> = true",
