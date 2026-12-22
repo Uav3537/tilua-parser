@@ -24,6 +24,12 @@ export interface TiluaConfig {
     readonly paths: Readonly<Record<string, readonly string[]>>
     /** Where `paths` targets resolve from, absolute. The config's folder unless set. */
     readonly baseUrl: string
+    /** What the build is for: `"production"` (the default), or
+     *  `"developing"`, where a type library may leave out what only a
+     *  released program needs. The compiler hands it to every library's
+     *  lowering (`PluginContext.type`); it lowers tilua itself the same way
+     *  for both. */
+    readonly type: BuildType
     /** How many files the compiler writes. `"single"` (the default) is one
      *  file holding every module. `"chunks"` keeps what the entry imports in
      *  the entry's file and writes what only an `import()` reaches to files of
@@ -83,6 +89,9 @@ export function outputPathOf(config: TiluaConfig, file: string): string {
 /** See `TiluaConfig.output`. */
 export type OutputMode = "single" | "chunks" | "files"
 
+/** See `TiluaConfig.type`. */
+export type BuildType = "developing" | "production"
+
 export interface ConfigProblem {
     /** The file the problem is about: a config file, or a file it names. */
     readonly file: string
@@ -128,9 +137,10 @@ export function findConfig(file: string, host: ProjectHost = nodeHost): ConfigLo
 
 /** The options every project has. A type library may declare more. */
 export const CONFIG_OPTIONS = [
-    "types", "paths", "baseUrl", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify",
+    "types", "paths", "baseUrl", "type", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify",
 ] as const
 const OUTPUTS = ["single", "chunks", "files"] as const
+const BUILD_TYPES = ["developing", "production"] as const
 
 /** Read and check one config file. Problems do not stop the rest of it from
  *  applying. A key that is not one of `CONFIG_OPTIONS` is kept in
@@ -196,6 +206,12 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
             + "and a library says what more its Lua has — add \"luau\" to 'types' (\"roblox\" loads it)")
     }
 
+    let type: BuildType = "production"
+    if (options.type !== undefined) {
+        if ((BUILD_TYPES as readonly unknown[]).includes(options.type)) type = options.type as BuildType
+        else problem("type", `'type' must be one of: ${BUILD_TYPES.join(", ")}`)
+    }
+
     let output: OutputMode = "single"
     if (options.output !== undefined) {
         if (typeof options.output === "string" && (OUTPUTS as readonly string[]).includes(options.output)) {
@@ -254,7 +270,7 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
 
     return {
         config: {
-            path: file, directory, source, types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap,
+            path: file, directory, source, types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap,
             indent, minify, libraryOptions,
         },
         problems,

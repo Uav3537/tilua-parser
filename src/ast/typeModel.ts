@@ -444,6 +444,9 @@ export interface TemplateLiteralType {
     quasis: string[]
     types: Type[]
     alias?: string
+    /** Inferred from a `const` template string rather than written as a type:
+     *  wherever it widens (`let b = a`, `[a]`) it is `string` again. */
+    fresh?: boolean
 }
 
 // ------------------------------------------------------------
@@ -1248,6 +1251,8 @@ export function widen(t: Type, keep?: (t: Type) => boolean): Type {
     switch (t.kind) {
         case "literal":
             return primitive(t.base)
+        case "templateLiteral":
+            return t.fresh ? primitive("string") : t
         // A read-only list was frozen on purpose (`as const`), as a frozen
         // object was: what it holds stays as narrow as it was written.
         case "array":

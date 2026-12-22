@@ -32,6 +32,7 @@
  */
 import type { Type } from "../ast/typeModel"
 import type { ModuleExports } from "../ast/analyzeTypes"
+import type { BuildType } from "./config"
 
 export interface LoweringPlugin {
     /** Luau the plugin needs in the output, by a key it chooses. Each is a
@@ -178,6 +179,10 @@ export interface PluginContext {
     /** The options this library declares (`tilua.options` in its
      *  package.json), as the project's config sets them — or their defaults. */
     readonly options: Readonly<Record<string, boolean | number | string | null | undefined>>
+    /** What the build is for. A compiler from before it says nothing: take
+     *  anything but `"developing"` as production, so what a released program
+     *  needs is only ever left out on purpose. */
+    readonly type?: BuildType
 }
 
 /** What a hook that lowers a site of the program can do there. */

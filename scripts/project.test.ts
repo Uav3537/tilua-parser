@@ -200,8 +200,17 @@ const rel = (path: string | undefined): string | undefined =>
     ], [[
         "'typed' must be true or false (an option of '@tilua-types/opts')",
         "'mode' must be one of: \"fast\", \"safe\" (an option of '@tilua-types/opts')",
-        "Unknown option 'other'. Options are: types, paths, baseUrl, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typed, mode, level",
+        "Unknown option 'other'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typed, mode, level",
     ], [{ typed: true, mode: "fast", level: undefined }]])
+
+    const buildType = (type?: unknown) => {
+        const { config, problems } = loadConfig(join(ROOT, "tilua.config.json"), host({ "tilua.config.json": JSON.stringify({ type }) }))
+        return [config?.type, problems.map(p => p.message)]
+    }
+    check("type: production unless the config says developing", [buildType(), buildType("developing"), buildType("production"), buildType("dev")], [
+        ["production", []], ["developing", []], ["production", []],
+        ["production", ["'type' must be one of: developing, production"]],
+    ])
 
     // A package lowers once, after what it depends on, in whatever order the
     // config lists them: the last lowering is asked first, so a dependency

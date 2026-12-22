@@ -125,6 +125,10 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
   is what the library's lowering says (`importCall`, `importValue`).
   Re-exported (`export { z } from "zod"`, or `export { z }` of an import),
   its types go along.
+- **`type`** — what the build is for: `"production"` (the default) or
+  `"developing"`. The compiler hands it to every library's lowering
+  (`PluginContext.type`), which may leave out of a developing build what only a
+  released program needs. The parser only checks it.
 - **`treeShaking`** — the compiler's: `true` leaves out of a bundle what the
   entry never reaches. The parser only checks it.
 - **`lineMap`** — the compiler's: `false` leaves out of a bundle the map that

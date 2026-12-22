@@ -5,6 +5,7 @@ import type {
     TableExpression, ArrayExpression, IfStatement, TypePredicateNode, DeclareClassStatement, DeclareStatement,
     ClassDeclaration, TypeAliasStatement, ExportTypeAliasStatement, ClassExpression, ClassLike, ClassMember,
     Docs, DocParam, DocReturns, GenericForStatement, MethodCallExpression, DeclareMetatableStatement, TryStatement, CatchClause, BinaryExpression, CompoundAssignmentStatement,
+    InterpolatedStringExpression,
 } from "./nodes"
 import { LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeScopes"
 import { checkDocs, DocsIndex, type DocsContext, type NamedType } from "./checkDocs"
@@ -4887,7 +4888,11 @@ class TypeAnalyzer {
                 if (target.type === "IdentifierPattern" && target.typeAnnotation && source) {
                     this.applyContext(source, this.resolveType(target.typeAnnotation))
                 }
-                const inferred = source ? this.inferInitializer(stmt, source, env) : nilType
+                let inferred = source ? this.inferInitializer(stmt, source, env) : nilType
+                if (stmt.kind === "const" && target.type === "IdentifierPattern" && !target.typeAnnotation && source) {
+                    const written = unwrapParens(source.type === "AsConstExpression" ? source.expression : source)
+                    if (written.type === "InterpolatedStringExpression") inferred = this.templateType(written)
+                }
                 if (stmt.kind === "const" && target.type === "IdentifierPattern" && source) {
                     const call = unwrapParens(source)
                     const id = this.bindingIdByName(target.name, target)
@@ -7834,7 +7839,7 @@ class TypeAnalyzer {
                     if (id !== undefined) this.annotated.add(id)
                 } else {
                     t = mode === "asconst" || mode === "keep" ? valueType
-                        : mode === "const" ? (valueType.kind === "literal" ? valueType : widen(valueType))
+                        : mode === "const" ? (valueType.kind === "literal" || valueType.kind === "templateLiteral" ? valueType : widen(valueType))
                         : widen(valueType)
                     // As in TypeScript, what the name is first given is its
                     // type from then on: `let n = 1` holds numbers, and
@@ -8695,6 +8700,28 @@ class TypeAnalyzer {
     private joinReturns(returns: readonly Type[]): Type {
         if (!returns.some(isPack)) return union([...returns])
         return pack(union(returns.map(t => (t === BARE_RETURN ? tuple([]) : returnedList(t)))))
+    }
+
+    /** `` `${name}~~` `` -> `` `${string}~~` ``. Only for a `const`: anywhere
+     *  else the value is a `string`, as in TypeScript, which keeps a loop that
+     *  builds text up from growing its own type. */
+    private templateType(expr: InterpolatedStringExpression): Type {
+        const quasis = [""]
+        const types: Type[] = []
+        for (const part of expr.parts) {
+            if (part.kind === "string") {
+                quasis[quasis.length - 1] += part.value
+                continue
+            }
+            const type = this.typeOf.get(part.expression) ?? stringType
+            const members = type.kind === "union" ? type.types : [type]
+            const spelled = members.every(m => m.kind === "literal") ||
+                (type.kind === "primitive" && (type.name === "number" || type.name === "boolean"))
+            types.push(spelled ? type : stringType)
+            quasis.push("")
+        }
+        if (quasis.every(q => q === "") && types.length === 1 && types[0] === stringType) return stringType
+        return this.reduceType({ kind: "templateLiteral", quasis, types, fresh: true })
     }
 
     private inferInner(expr: Expression, env: FlowEnv): Type {

@@ -6,7 +6,7 @@
 export { nodeHost, type ProjectHost } from "./host"
 export {
     CONFIG_FILE_NAMES, CONFIG_OPTIONS, findConfig, outputPathOf, loadConfig, stripJsonComments,
-    type TiluaConfig, type OutputMode, type ConfigProblem, type ConfigLookup,
+    type TiluaConfig, type OutputMode, type BuildType, type ConfigProblem, type ConfigLookup,
 } from "./config"
 export {
     resolveTypeLibraries, libraryModuleIndex, libraryPackageNames, libraryImportHints,
