@@ -7,6 +7,7 @@
  * folder is an error, since it would be ambiguous which applies.
  */
 import { dirname, isAbsolute, join, relative, resolve } from "node:path"
+import { TYPECHECK_DEFAULTS, type TypeChecks } from "../ast/typechecks"
 import { nodeHost, type ProjectHost } from "./host"
 
 export const CONFIG_FILE_NAMES = ["tilua.config.json", "tilua.config.jsonc"] as const
@@ -68,6 +69,10 @@ export interface TiluaConfig {
      *  One line cannot be mapped back to the project's, so it goes without
      *  the line map. The compiler's to act on. `false` unless set. */
     readonly minify: boolean
+    /** The checks beyond the usual ones, each on or off. One the config does
+     *  not name is as `TYPECHECK_DEFAULTS` has it. For `analyzeTypes`'s
+     *  option of the same name. */
+    readonly typechecks: TypeChecks
     /** Every other key the config holds, as written: options a type library
      *  declares (`tilua.options` in its package.json). Which are real, and
      *  whether their values fit, only the libraries can say — see
@@ -138,6 +143,7 @@ export function findConfig(file: string, host: ProjectHost = nodeHost): ConfigLo
 /** The options every project has. A type library may declare more. */
 export const CONFIG_OPTIONS = [
     "types", "paths", "baseUrl", "type", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify",
+    "typechecks",
 ] as const
 const OUTPUTS = ["single", "chunks", "files"] as const
 const BUILD_TYPES = ["developing", "production"] as const
@@ -268,10 +274,28 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
         else problem("minify", "'minify' must be true or false")
     }
 
+    const typechecks = { ...TYPECHECK_DEFAULTS }
+    if (options.typechecks !== undefined) {
+        const value = options.typechecks
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+            for (const [name, on] of Object.entries(value)) {
+                if (!Object.hasOwn(TYPECHECK_DEFAULTS, name)) {
+                    problem(name, `Unknown option '${name}' in 'typechecks'. Options are: ${Object.keys(TYPECHECK_DEFAULTS).join(", ")}`)
+                } else if (typeof on !== "boolean") {
+                    problem(name, `'${name}' must be true or false`)
+                } else {
+                    typechecks[name as keyof typeof typechecks] = on
+                }
+            }
+        } else {
+            problem("typechecks", "'typechecks' must be an object, such as { \"noUncheckedIndexedAccess\": true }")
+        }
+    }
+
     return {
         config: {
             path: file, directory, source, types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap,
-            indent, minify, libraryOptions,
+            indent, minify, typechecks, libraryOptions,
         },
         problems,
     }

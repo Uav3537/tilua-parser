@@ -12,6 +12,8 @@ import { checkDocs, DocsIndex, type DocsContext, type NamedType } from "./checkD
 import { docsOfAll } from "./docs"
 import { intrinsicDocs, preludeProgram } from "./prelude"
 import { standardLibrary } from "./standardLibrary"
+import { TYPECHECK_DEFAULTS, type TypeChecks } from "./typechecks"
+import { unusedNames } from "./unusedNames"
 import { isModuleLibrary, libraryExportedTypes, libraryExportedValues, libraryTypeNames } from "./libraryModules"
 import {
     type Type, type ObjectProperty, type ObjectType, type FunctionType, type TypePredicate, type ClassInfo, type ClassVariance,
@@ -47,6 +49,8 @@ export interface TypeDiagnostic {
         | { title: string; replace: string; import?: { name: string; from: string } }
     /** `node` names something `@deprecated`: an editor strikes it out. */
     deprecated?: true
+    /** `node` is never run, or never used: an editor dims it. */
+    unnecessary?: true
 }
 
 /** One kind of value a type can hold at run time: what Luau's `type()` says
@@ -291,6 +295,11 @@ export interface AnalyzeTypesOptions {
      *  is off unless asked for — exactly like `analyzeScopes`'s
      *  `reportUndeclared`. */
     reportUnknownTypes?: boolean
+    /** The checks the project turned on and off: the config's `typechecks`.
+     *  One it does not name is as `TYPECHECK_DEFAULTS` has it. Give every module
+     *  of a project the same ones, checked or only read: they change what
+     *  types it exports, not only what is reported. */
+    typechecks?: Partial<TypeChecks>
 }
 
 /** One file on its own, or a module whose imports are all checked first. */
@@ -1872,6 +1881,7 @@ class TypeAnalyzer {
 
     /** The definitions files, the standard library first unless `noLib`. */
     private readonly libs: readonly Program[]
+    private readonly checks: TypeChecks
 
     constructor(
         private readonly program: Program,
@@ -1879,6 +1889,7 @@ class TypeAnalyzer {
         private readonly options: AnalyzeTypesOptions,
     ) {
         this.emitDiagnostics = options.diagnostics ?? true
+        this.checks = { ...TYPECHECK_DEFAULTS, ...options.typechecks }
         this.libs = options.noLib ? options.libs ?? [] : [standardLibrary(), ...options.libs ?? []]
     }
 
@@ -1971,6 +1982,7 @@ class TypeAnalyzer {
             if (this.emitDiagnostics) {
                 this.checkLibraryTypeNames()
                 this.diagnostics.push(...checkDocs(this.docsContext, this.docs))
+                this.reportUnnecessary()
             }
         })
         return {
@@ -1995,6 +2007,29 @@ class TypeAnalyzer {
             propertyOf: (type, name) => this.inContext(() => this.propertyOf(type, name)),
             typeDefaults: generics => this.typeDefaults(generics),
             diagnostics: this.diagnostics,
+        }
+    }
+
+    /** Code that never runs and names nothing uses, where the project has them
+     *  be errors. */
+    private reportUnnecessary(): void {
+        if (!this.checks.allowUnreachableCode) {
+            for (const { from, to } of this.unreachable.values()) {
+                // One error over all of it: only a node's span is read.
+                const node = {
+                    ...from,
+                    line: { start: from.line.start, end: to.line.end },
+                    column: { start: from.column.start, end: to.column.end },
+                }
+                this.diagnostics.push({ node, message: "Unreachable code detected", unnecessary: true })
+            }
+        }
+        const { noUnusedLocals, noUnusedParameters } = this.checks
+        if (!noUnusedLocals && !noUnusedParameters) return
+        for (const { node, message, kind } of unusedNames(this.program, this.scopes)) {
+            if (kind === "parameter" ? noUnusedParameters : noUnusedLocals) {
+                this.diagnostics.push({ node: node as Expression, message, unnecessary: true })
+            }
         }
     }
 
@@ -3339,6 +3374,7 @@ class TypeAnalyzer {
         // A field that is only declared, and that the constructor does not
         // assign on every way through it, is nil at run time however it is
         // annotated.
+        if (!this.checks.strictPropertyInitialization) return
         const assigned = constructor ? definitelyAssigned(constructor.func.body) ?? ALL_FIELDS : new Set<string>()
         for (const member of stmt.members) {
             if (member.type !== "ClassField" || member.isStatic || member.init) continue
@@ -3407,6 +3443,13 @@ class TypeAnalyzer {
             }
             const mine = own.get(key)
             if (!inherited || !mine || inherited.private && !inherited.private.protected) continue
+            // Writing what the base left abstract replaces nothing.
+            if (this.checks.noImplicitOverride && !member.isOverride && !inherited.abstract) {
+                this.diagnostics.push({
+                    node: member.name,
+                    message: `'${key}' replaces the '${key}' of '${stmt.superclass!.name}', so it must be marked 'override'`,
+                })
+            }
             // Their `this` differ by definition; what they take after it is
             // what has to line up.
             const written = withoutReceiver(mine.type)
@@ -3753,27 +3796,7 @@ class TypeAnalyzer {
         if (declared.kind === "any" || declared.kind === "unknown" || declared.kind === "never") return
         if (isPack(declared) && isAssignable(tuple([]), returnedList(declared))) return
         if (isAssignable(nilType, declared) || this.namesNothing(declared)) return
-        let found = false
-        const walk = (statements: readonly Statement[]): void => {
-            for (const statement of statements) {
-                if (found) return
-                if (statement.type === "ReturnStatement") { found = true; return }
-                for (const value of Object.values(statement)) {
-                    if (value && typeof value === "object" && "statements" in (value as object)) {
-                        walk((value as Block).statements)
-                    } else if ((value as { type?: unknown } | undefined)?.type === "CatchClause") {
-                        walk((value as CatchClause).body.statements)
-                    } else if (Array.isArray(value)) {
-                        for (const item of value) {
-                            const block = item as { body?: Block }
-                            if (block?.body?.statements) walk(block.body.statements)
-                        }
-                    }
-                }
-            }
-        }
-        walk(func.body.statements)
-        if (found) {
+        if (this.returnsIn(func.body).length) {
             if (this.blockAlwaysExits(func.body)) return
             this.diagnostics.push({
                 node: func.body,
@@ -3788,6 +3811,66 @@ class TypeAnalyzer {
             message: `A function that returns '${briefType(declared)}' must return a value`,
         })
     }
+
+    /** Every `return` of this body's own, not of a function inside it. */
+    private returnsIn(body: Block): ReturnStatement[] {
+        const found: ReturnStatement[] = []
+        const walk = (statements: readonly Statement[]): void => {
+            for (const statement of statements) {
+                if (statement.type === "ReturnStatement") {
+                    found.push(statement)
+                    continue
+                }
+                for (const value of Object.values(statement)) {
+                    if (value && typeof value === "object" && "statements" in (value as object)) {
+                        walk((value as Block).statements)
+                    } else if ((value as { type?: unknown } | undefined)?.type === "CatchClause") {
+                        walk((value as CatchClause).body.statements)
+                    } else if (Array.isArray(value)) {
+                        for (const item of value) {
+                            const block = item as { body?: Block }
+                            if (block?.body?.statements) walk(block.body.statements)
+                        }
+                    }
+                }
+            }
+        }
+        walk(body.statements)
+        return found
+    }
+
+    /** `noImplicitReturns`: a function that gives a value on one path and
+     *  runs off its end, or says a bare `return`, on another. Only where the
+     *  nil that leaves is no error already: its type admits nil, or none is
+     *  written. */
+    private checkImplicitReturns(func: FunctionBody, declared: Type | undefined): void {
+        if (!this.checks.noImplicitReturns || !this.emitDiagnostics || func.predicate) return
+        // Nothing but nil to give, or a type that says nothing of it.
+        const saysNothing = (type: Type): boolean => {
+            const t = this.expand(type)
+            return t.kind === "any" || t.kind === "unknown" || t.kind === "never"
+                || t.kind === "primitive" && (t.name === "nil" || t.name === "void")
+                || t.kind === "union" && t.types.some(m => m.kind === "primitive" && m.name === "void")
+        }
+        if (declared && (isPack(declared) || saysNothing(declared) || !isAssignable(nilType, declared))) return
+        const returns = this.returnsIn(func.body)
+        const values = returns.filter(r => r.argument)
+        if (!values.length) return
+        if (!declared && values.every(r => saysNothing(this.typeOf.get(r.argument!) ?? anyType))) return
+        for (const node of returns) {
+            if (!node.argument) this.reportImplicitReturn(node)
+        }
+        if (!this.blockAlwaysExits(func.body)) this.reportImplicitReturn(func.body)
+    }
+
+    private reportImplicitReturn(node: ReturnStatement | Block): void {
+        if (this.implicitReturnReported.has(node)) return
+        this.implicitReturnReported.add(node)
+        this.diagnostics.push({ node, message: "Not every path returns a value: write 'return nil' where there is none" })
+    }
+
+    /** Already reported: a body is visited more than once. */
+    private readonly implicitReturnReported = new WeakSet<object>()
 
     /** Does this type rest on a name nothing declares? Such a type says
      *  nothing about what fits it, so checking against it only piles a second
@@ -5027,7 +5110,7 @@ class TypeAnalyzer {
                 const target = stmt.target
                 const source = stmt.value
                 if (target.type === "MemberExpression" || target.type === "IndexExpression") {
-                    this.applyContext(source, this.infer(target, env))
+                    this.applyContext(source, this.inferWritten(target, env))
                 } else if (target.type === "Identifier") {
                     const id = this.bindingIdOf(target)
                     if (id !== undefined && this.annotated.has(id)) this.applyContext(source, this.bindingType.get(id))
@@ -5058,7 +5141,7 @@ class TypeAnalyzer {
                         }
                     }
                 } else if (target.type === "MemberExpression" || target.type === "IndexExpression") {
-                    this.infer(target, env)
+                    this.inferWritten(target, env)
                     // A property that cannot be written at all is the one
                     // mistake; what was written to it is beside the point.
                     if (!this.checkReadonlyAssign(target, env)) this.checkMemberAssign(stmt, target, vt, env)
@@ -5582,7 +5665,7 @@ class TypeAnalyzer {
             const handlerEnv = forkEnv(thrown)
             const param = stmt.handler.param
             if (param) {
-                let caught: Type = unknownType
+                let caught: Type = this.checks.useUnknownInCatchVariables ? unknownType : anyType
                 if (param.typeAnnotation) {
                     const written = this.resolveType(param.typeAnnotation)
                     if (written.kind === "any" || written.kind === "unknown") caught = written
@@ -5713,7 +5796,7 @@ class TypeAnalyzer {
         // Nothing says what it holds, and nothing will: a parameter with no
         // type is `any`, which turns off every check made of what is done
         // with it. Where it is written says so.
-        if (this.emitDiagnostics && !receiver && p.name && (p as { line?: unknown }).line
+        if (this.checks.noImplicitAny && this.emitDiagnostics && !receiver && p.name && (p as { line?: unknown }).line
             && !this.untypedParamReported.has(p)) {
             this.untypedParamReported.add(p)
             this.diagnostics.push({
@@ -6246,7 +6329,9 @@ class TypeAnalyzer {
         }
         this.withVarargs(func, () => this.collectReturns(returns, () => {
             this.visitBlock(func.body, env)
-            this.checkReturnsAtAll(func, this.declaredReturns[this.declaredReturns.length - 1])
+            const declared = this.declaredReturns[this.declaredReturns.length - 1]
+            this.checkReturnsAtAll(func, declared)
+            this.checkImplicitReturns(func, declared)
         }))
     }
 
@@ -7474,7 +7559,7 @@ class TypeAnalyzer {
         if (!key.types.every(m => m.kind === "literal")) return
         const object = this.expand(this.typeOf.get(source.object) ?? unknownType)
         if (object.kind !== "object") return
-        this.correlateBindings(env, [keyId, valueId], key.types.map(m => [m, this.indexedType(object, m)]))
+        this.correlateBindings(env, [keyId, valueId], key.types.map(m => [m, this.indexRead(object, m)]))
     }
 
     private correlateDestructuring(pattern: BindingTarget, source: Type, env: FlowEnv): void {
@@ -7495,7 +7580,7 @@ class TypeAnalyzer {
             names.push(name)
         }
         if (ids.length < 2) return
-        this.correlateBindings(env, ids, objects.map(member => names.map(name => this.propertyType(member, name))))
+        this.correlateBindings(env, ids, objects.map(member => names.map(name => this.memberRead(member, name))))
     }
 
     /** `[step, state, first]` — what a call such as `pairs(t)` answers — as
@@ -7754,7 +7839,7 @@ class TypeAnalyzer {
             }
             case "MemberExpression":
             case "IndexExpression":
-                this.infer(target, env)
+                this.inferWritten(target, env)
                 this.checkReadonlyAssign(target, env)
                 this.assignToRef(target, widen(valueType), env)
                 return
@@ -7764,7 +7849,7 @@ class TypeAnalyzer {
                         : !p.computed && p.key.type === "StringLiteral" ? p.key.value : undefined
                     // `{ a } = v` reads `v.a`, and is as wrong where there is none.
                     if (key !== undefined) this.checkMissingMember(p.key as Identifier, valueType, key)
-                    const pt = key !== undefined ? this.propertyType(valueType, key) : unknownType
+                    const pt = key !== undefined ? this.memberRead(valueType, key) : unknownType
                     this.reassignPattern(p.value, this.withDefault(pt, p.default, env), env, memberLabel(label, key))
                 }
                 if (target.rest) this.reassignPattern(target.rest, this.withoutKeys(valueType, target.properties), env)
@@ -7772,7 +7857,7 @@ class TypeAnalyzer {
             }
             case "ArrayPattern": {
                 target.elements.forEach((el, i) => {
-                    if (el) this.reassignPattern(el.value, this.withDefault(this.elementType(valueType, i), el.default, env), env, memberLabel(label, i + 1))
+                    if (el) this.reassignPattern(el.value, this.withDefault(this.elementRead(valueType, i), el.default, env), env, memberLabel(label, i + 1))
                 })
                 if (target.rest) this.reassignPattern(target.rest, this.restAfter(valueType, target.elements.length), env)
                 return
@@ -7862,7 +7947,7 @@ class TypeAnalyzer {
                     // `const { a } = v` reads `v.a`, and is as wrong where
                     // there is none.
                     if (key !== undefined) this.checkMissingMember(p.key as Identifier, valueType, key)
-                    const propType = key !== undefined ? this.propertyType(valueType, key) : unknownType
+                    const propType = key !== undefined ? this.memberRead(valueType, key) : unknownType
                     this.bindPattern(p.value, this.withDefault(propType, p.default, env), env, mode, memberLabel(label, key))
                 }
                 if (target.rest) this.bindPattern(target.rest, this.withoutKeys(valueType, target.properties), env, mode)
@@ -7871,7 +7956,7 @@ class TypeAnalyzer {
             case "ArrayPattern": {
                 target.elements.forEach((el, i) => {
                     if (!el) return
-                    this.bindPattern(el.value, this.withDefault(this.elementType(valueType, i), el.default, env), env, mode, memberLabel(label, i + 1))
+                    this.bindPattern(el.value, this.withDefault(this.elementRead(valueType, i), el.default, env), env, mode, memberLabel(label, i + 1))
                 })
                 if (target.rest) this.bindPattern(target.rest, this.restAfter(valueType, target.elements.length), env, mode)
                 return
@@ -8238,6 +8323,38 @@ class TypeAnalyzer {
         return true
     }
 
+    /** `noPropertyAccessFromIndexSignature`: `map.name`, where only an index
+     *  signature says that there is a `name`. */
+    private checkIndexSignatureAccess(node: Identifier, object: Type): void {
+        if (!this.checks.noPropertyAccessFromIndexSignature || !this.emitDiagnostics) return
+        if (this.indexSignatureReported.has(node) || !this.fromIndexSignature(object, node.name)) return
+        this.indexSignatureReported.add(node)
+        this.diagnostics.push({
+            node,
+            message: `'${node.name}' comes from an index signature, so it must be read as ["${node.name}"]`,
+        })
+    }
+
+    private readonly indexSignatureReported = new WeakSet<Identifier>()
+
+    private fromIndexSignature(object: Type, name: string): boolean {
+        const t = this.expand(object)
+        switch (t.kind) {
+            case "union": return t.types.some(m => this.fromIndexSignature(m, name))
+            case "intersection":
+                return t.types.some(m => this.fromIndexSignature(m, name))
+                    && !t.types.some(m => {
+                        const part = this.expand(m)
+                        return part.kind === "object" && part.properties.has(name)
+                    })
+            case "difference": return this.fromIndexSignature(t.base, name)
+            case "typeParam": return !!t.constraint && this.fromIndexSignature(t.constraint, name)
+            case "object": return !t.properties.has(name) && !!t.indexer && isAssignable(literal(name), t.indexer.key)
+                && this.metatableMethod(t, name) === undefined
+            default: return false
+        }
+    }
+
     /** Is `name` certainly not a member of `object`? See `checkMissingMember`. */
     private memberMissing(object: Type, name: string): boolean {
         if (this.stringParts(object)) return false
@@ -8581,6 +8698,78 @@ class TypeAnalyzer {
         }
         // An `any` key could have been any of them.
         return index.kind === "any" ? anyType : unknownType
+    }
+
+    /** `t[k]` read as the program runs: `indexedType`, and nil as well where
+     *  the slot may be empty and the project asked to be told
+     *  (`noUncheckedIndexedAccess`). A type written `T[K]` names what a slot
+     *  holds, not a read of one, and stays `indexedType`. */
+    private indexRead(raw: Type, idx: Type): Type {
+        return this.orMissing(raw, idx, this.indexedType(raw, idx))
+    }
+
+    /** `t.name`, as `indexRead` is `t[k]`. */
+    private memberRead(raw: Type, name: string): Type {
+        return this.orMissing(raw, literal(name), this.propertyType(raw, name))
+    }
+
+    /** What `[a, b] = t` takes from the place `index`, counted from 0. */
+    private elementRead(raw: Type, index: number): Type {
+        return this.orMissing(raw, literal(index + 1), this.elementType(raw, index))
+    }
+
+    private orMissing(raw: Type, idx: Type, held: Type): Type {
+        return this.mayMiss(raw, idx) ? optional(held) : held
+    }
+
+    /** Whether nothing in the type of `t` says that `t[k]` is there: an
+     *  array's element, what an indexer holds, a tuple read by a number that
+     *  is not known or past its fixed places. A property that is declared
+     *  says for itself whether it is optional. Always `false` unless
+     *  `noUncheckedIndexedAccess` is on. */
+    private mayMiss(raw: Type, idx: Type): boolean {
+        if (!this.checks.noUncheckedIndexedAccess) return false
+        const t = this.expand(raw)
+        if (t.kind === "union") return t.types.some(m => this.mayMiss(m, idx))
+        const index = this.expand(idx)
+        if (index.kind === "union") return index.types.some(m => this.mayMiss(t, m))
+        // `T[K]` is worked out once `K` is known.
+        if (containsTypeParam(index)) return false
+        switch (t.kind) {
+            case "difference": return this.mayMiss(t.base, index)
+            case "typeParam": return !!t.constraint && this.mayMiss(t.constraint, index)
+            // One part that is sure of the slot is enough.
+            case "intersection": {
+                const parts = t.types.filter(m => m.kind !== "typeParam" && this.indexedType(m, index).kind !== "unknown")
+                return parts.length > 0 && parts.every(m => this.mayMiss(m, index))
+            }
+            // A name read off a list is a method's, or its length.
+            case "array": return !(index.kind === "literal" && typeof index.value === "string")
+            case "tuple": {
+                if (index.kind !== "literal") return true
+                if (typeof index.value !== "number") return false
+                const upTo = t.elements.slice(0, index.value)
+                return upTo.length < index.value ? !!t.rest || hasSpread(t) : upTo.some(e => e.kind === "spread")
+            }
+            case "object":
+                if (index.kind === "literal" && t.properties.has(String(index.value))) return false
+                return !!t.indexer && (index.kind !== "literal" || isAssignable(index, t.indexer.key))
+            default: return false
+        }
+    }
+
+    /** The `t[k]` or `t.name` being assigned to. What may be put there is
+     *  what the slot holds, not the nil it may read as before. */
+    private writing: Expression | undefined
+
+    private inferWritten(target: MemberExpression | IndexExpression, env: FlowEnv): Type {
+        const outer = this.writing
+        this.writing = target
+        try {
+            return this.infer(target, env)
+        } finally {
+            this.writing = outer
+        }
     }
 
     /** `to`, rebuilt from `from`, under `from`'s alias name — with the name's
@@ -9006,13 +9195,17 @@ class TypeAnalyzer {
                 const key = this.refKeyOf(expr)
                 const narrowed = key === undefined ? undefined : env.get(key)
                 this.checkStringMember(expr, obj, literal(expr.property.name))
+                this.checkIndexSignatureAccess(expr.property, obj)
                 // A member that is not there was reported where it is read,
                 // and reads as `any`: what is done with it is not a second
                 // mistake.
                 if (narrowed === undefined && (this.checkSuperField(expr) || this.checkMissingMember(expr.property, obj, expr.property.name))) {
                     return this.chainResult(expr, anyType, shortCircuits)
                 }
-                return this.chainResult(expr, narrowed ?? this.propertyType(obj, expr.property.name), shortCircuits)
+                if (this.writing === expr && this.mayMiss(obj, literal(expr.property.name))) {
+                    return this.chainResult(expr, this.propertyType(obj, expr.property.name), shortCircuits)
+                }
+                return this.chainResult(expr, narrowed ?? this.memberRead(obj, expr.property.name), shortCircuits)
             }
 
             case "IndexExpression": {
@@ -9026,7 +9219,8 @@ class TypeAnalyzer {
                 if (this.checkIndexKey(expr, obj, idx)) return this.chainResult(expr, anyType, shortCircuits)
                 const member = this.stringMember(obj, this.expand(idx))
                 if (member) return this.chainResult(expr, member, shortCircuits)
-                return this.chainResult(expr, narrowed ?? this.indexedType(obj, idx), shortCircuits)
+                if (this.writing === expr && this.mayMiss(obj, idx)) return this.chainResult(expr, this.indexedType(obj, idx), shortCircuits)
+                return this.chainResult(expr, narrowed ?? this.indexRead(obj, idx), shortCircuits)
             }
 
             case "CallExpression": {
@@ -9498,7 +9692,7 @@ class TypeAnalyzer {
         this.checkMissingMember(expr.method, objType, expr.method.name)
         const fromMetatable = this.receiverMetatableMember(objType, expr.method.name)
         if (fromMetatable) this.methodSources.set(expr, fromMetatable.source)
-        let method = fromMetatable?.type ?? this.propertyType(objType, expr.method.name)
+        let method = fromMetatable?.type ?? this.memberRead(objType, expr.method.name)
         // `f?(): number`: an optional method may not be there to call. Say
         // so — unless a test already has, `if (a.f) a:f()` — and call it as
         // the method it is when it is.
@@ -11054,9 +11248,9 @@ class TypeAnalyzer {
             case "ParenthesizedExpression":
                 return this.typeAtRef(expr.expression, env)
             case "MemberExpression":
-                return this.propertyType(this.typeAtRef(expr.object, env), expr.property.name)
+                return this.memberRead(this.typeAtRef(expr.object, env), expr.property.name)
             case "IndexExpression":
-                return this.indexedType(
+                return this.indexRead(
                     this.typeAtRef(expr.object, env),
                     this.typeOf.get(expr.index) ?? unknownType,
                 )
@@ -11082,10 +11276,12 @@ class TypeAnalyzer {
         const root = /^\$(\d+)/.exec(key)
         if (!root) return anyType
         let t = this.bindingType.get(Number(root[1])) ?? anyType
-        for (const step of key.slice(root[0].length).matchAll(/\.([^.#]+)|#(\d+)/g)) {
-            t = step[1] !== undefined
-                ? this.propertyType(t, step[1])
-                : this.indexedType(t, literal(Number(step[2])))
+        // `.name`, `#1` and `[$4]`, a slot read through a variable. A `[` that
+        // starts no such slot belongs to the name: `t["a[b"]`.
+        for (const step of key.slice(root[0].length).matchAll(/\.((?:[^.#[]|\[(?!\$\d+\]))+)|#(\d+)|\[\$(\d+)\]/g)) {
+            t = step[1] !== undefined ? this.memberRead(t, step[1])
+                : step[2] !== undefined ? this.indexRead(t, literal(Number(step[2])))
+                : this.indexRead(t, this.bindingType.get(Number(step[3])) ?? unknownType)
         }
         return t
     }
@@ -11267,7 +11463,7 @@ class TypeAnalyzer {
         // through `.` it cannot have been the value at all.
         const kept = parent.types.filter(m => m.kind === "primitive" && m.name === "nil"
             ? optional && overlaps(nilType, want)
-            : overlaps(this.propertyType(m, prop), want))
+            : overlaps(this.memberRead(m, prop), want))
         return kept.length ? union(kept) : parent
     }
 
@@ -11686,6 +11882,17 @@ class TypeAnalyzer {
         if (sides.includes("either") || (sides.includes("any") && sides.every(s => s === "any" || s === "number" || s === "either"))) {
             this.joins.set(node, "dynamic")
             return sides.includes("any") ? anyType : union([stringType, numberType])
+        }
+        // `words[1] + words[2]`, each `string | nil` only because the project
+        // asked to be told: an error, but one a build is still written with,
+        // and a check must not turn the join it was into an addition.
+        if (this.checks.noUncheckedIndexedAccess && (this.includesNil(l) || this.includesNil(r))) {
+            const held = [kind(withoutNil(l)), kind(withoutNil(r))]
+            if (!held.includes("other") && held.some(s => s === "string" || s === "either" || s === "any")) {
+                this.checkOperands(node, "+", l, r)
+                this.joins.set(node, "dynamic")
+                return held.includes("string") ? stringType : held.includes("any") ? anyType : union([stringType, numberType])
+            }
         }
         return undefined
     }

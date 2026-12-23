@@ -137,6 +137,38 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
 - **`indent`** / **`minify`** — the compiler's: how the output is laid out.
   `indent` is `"\t"` or a number of spaces a block level; `minify: true`
   writes it on one line, without the line map. The parser only checks them.
+- **`typechecks`** — checks to turn on or off, by tsconfig's names for them.
+  One the config does not name keeps its default (`TYPECHECK_DEFAULTS`):
+
+  ```jsonc
+  "typechecks": { "noUnusedLocals": true, "noImplicitAny": false }
+  ```
+
+  | check | default | |
+  |---|---|---|
+  | `noImplicitAny` | `true` | a parameter nothing gives a type is an error; `false` leaves it `any` |
+  | `strictPropertyInitialization` | `true` | a class field the constructor leaves nil, though its type does not admit nil, is an error |
+  | `useUnknownInCatchVariables` | `true` | `e` in `catch (e)` is `unknown`; `false` makes it `any` |
+  | `allowUnreachableCode` | `true` | code that never runs is only dimmed in an editor; `false` makes it an error |
+  | `noUncheckedIndexedAccess` | `false` | what is read by a key that may not be there may be nil (below) |
+  | `noPropertyAccessFromIndexSignature` | `false` | `map.name` is an error where only `[string]: T` answers for it: write `map["name"]` |
+  | `noImplicitReturns` | `false` | a function that returns a value on one path has to on every path, even where its type admits nil |
+  | `noImplicitOverride` | `false` | a member that replaces the base class's must be marked `override`; one that writes an abstract member need not be |
+  | `noUnusedLocals` | `false` | a variable, function, class, import or type nothing uses is an error |
+  | `noUnusedParameters` | `false` | a parameter nothing uses is an error |
+
+  What counts as unused is what `unusedNames` lists: a name that starts with
+  `_` never is. There is no `strict` and no `strictNullChecks`: nil is always
+  checked.
+
+  - `noUncheckedIndexedAccess` — what is read by a key that may not be there
+    may be nil: an array's element (`xs[i]`, `const [a] = xs`), what a map
+    holds (`map[name]`, `map.name`), a tuple past its fixed places or read by a
+    number that is not known. Test it (`if (xs[i])`, `xs[i]?.name`), or give a
+    default (`xs[i] ?? 0`). A `for (const x of xs)` hands out only what is
+    there, a declared property says for itself, and an assignment
+    (`xs[i] = v`) still takes what the slot holds. As in TypeScript,
+    `for (i = 1, xs.length)` proves nothing about `xs[i]`.
 - **A library's options** — any other key is an option a loaded type library
   declares (see below), such as `@tilua-types/luau`'s
   `typedExports`. `resolveTypeLibraries` checks them against what the loaded
@@ -1389,8 +1421,16 @@ narrows what follows it, and code after it is unreachable.
 **Unreachable code** — what follows a `return`, `break`, `continue` or
 `throw` in its block, or a call that never returns, is no error, as in
 JavaScript: it is read and typed, `TypeAnalysis.unreachable` lists it, and an
-editor shows it dimmed. A bare `return` returns nothing when a statement begins
+editor shows it dimmed. (`"allowUnreachableCode": false` makes it an error.) A bare `return` returns nothing when a statement begins
 the line below it; otherwise what is below is its value, as in Lua.
+
+**Unused names** — `unusedNames(program, scopes)` lists the variables,
+parameters, functions, classes, imports and type aliases a file declares and
+never uses, for an editor to dim: no error, and no warning, unless the
+project's `noUnusedLocals` or `noUnusedParameters` is on. Writing to a name
+is no use of it, nor is a function naming itself. A name that starts with `_`,
+a numeric `for`'s counter and what `{ a, ...rest }` keeps out of `rest` are
+left alone.
 
 **Modules** — `import` / `export`, export lists, re-exports and `export *`.
 `export type { A }` (and `export type { A } from "./m"`) exports types and
@@ -1504,6 +1544,7 @@ analyzeTypes(program, scopes, {
   globalTypes: { … },         // types for specific globals; wins over `libs`
   libTypes: { … },            // extra named types for annotations
   diagnostics: true,          // emit type errors (default)
+  typechecks: { … },          // the config's `typechecks`; the same for every module of a project
   resolveModule: specifier => exportsOfThatFile,
                               // what an `import` sees; without it imports are `any`
 })

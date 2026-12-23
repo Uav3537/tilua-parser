@@ -8,7 +8,7 @@
 import { join, resolve, sep } from "node:path"
 import {
     findConfig, loadConfig, resolveTypeLibraries, libraryModuleIndex, libraryGlobals, isModuleLibrary, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
-    parse, parseWithRecovery, analyzeScopes, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives,
+    parse, parseWithRecovery, analyzeScopes, unusedNames, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives, TYPECHECK_DEFAULTS,
     type Docs, type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
     union, difference, literal, unknownType, numberType, nilType, PRELUDE_SOURCE,
@@ -200,7 +200,7 @@ const rel = (path: string | undefined): string | undefined =>
     ], [[
         "'typed' must be true or false (an option of '@tilua-types/opts')",
         "'mode' must be one of: \"fast\", \"safe\" (an option of '@tilua-types/opts')",
-        "Unknown option 'other'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typed, mode, level",
+        "Unknown option 'other'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typechecks, typed, mode, level",
     ], [{ typed: true, mode: "fast", level: undefined }]])
 
     const buildType = (type?: unknown) => {
@@ -6925,6 +6925,158 @@ function g() {
         "const chunk = loadstring(\"return 1\")",
         "if (chunk.success) { chunk.data() } else { const why: string = chunk.error }",
     ].join("\n")), [])
+}
+
+{
+    const unused = (...lines: string[]): string[] => {
+        const program = parse(lines.join("\n"))
+        return unusedNames(program, analyzeScopes(program)).map(u => `${u.node.line.start}:${u.node.column.start} ${/^'([^']+)'/.exec(u.message)?.[1] ?? u.message}`)
+    }
+    check("unused: variables, functions, classes and type aliases", unused(
+        "const a = 1", "let b = 2", "function f() {}", "class C {}", "type T = number", "interface I { x: number }",
+    ), ["1:7 a", "2:5 b", "3:10 f", "4:7 C", "5:6 T", "6:11 I"])
+    check("unused: a write is no use, a read is", unused(
+        "let a = 1", "a = 2", "let b = 1", "b += 1", "let c = 1", "c += 1", "print(c)", "const t = {} as any", "t.x = 1",
+    ), ["1:5 a", "3:5 b"])
+    check("unused: naming itself is no use", unused(
+        "function loop() { loop() }", "class Node { next: Node | nil = nil\nfunction make(): Node { return Node.new() } }", "type List = { next: List | nil }",
+    ), ["1:10 loop", "2:7 Node", "4:6 List"])
+    check("unused: functions that name each other are used", unused("function a() { b() }", "function b() { a() }"), [])
+    check("unused: what is exported is used", unused(
+        "export const a = 1", "export const { b, c: [d] } = {} as any", "export function f() {}", "export class C {}", "export type T = number",
+        "const e = 1", "type U = number", "export { e }", "export type { U }",
+    ), [])
+    check("unused: imports, one by one or the whole statement", unused(
+        "import { a, b } from \"./m\"", "import { c, d } from \"./m\"", "import * as M from \"./m\"", "import D from \"./m\"", "import \"./setup\"",
+        "import type { S } from \"./m\"", "import { K } from \"./m\"", "print(a)", "const x: K | M.T = nil as any", "print(x)",
+    ), ["1:13 b", "2:1 Nothing this imports is used", "4:1 D", "6:1 S"])
+    check("unused: parameters and loop variables", unused(
+        "function f(a: number, _b: number, { c }: { c: number }, ...rest: number[]) {}", "f(1, 2, { c: 1 })",
+        "for (i = 1, 3) { print(1) }", "for (const [k, v] of pairs({ x: 1 })) { print(v) }", "try { f(1, 2, { c: 1 }) } catch (e) { print(1) }",
+    ), ["1:12 a", "1:37 c", "1:60 rest", "4:13 k"])
+    check("unused: what a rest leaves out, `this`, `self`, and an abstract method's parameters are left alone", unused(
+        "const { a, ...others } = { a: 1, b: 2 }", "print(others)",
+        "export abstract class C { abstract function area(scale: number): number\nfunction go() {} }",
+        "export const o = { m() { print(1) }, __index: function(self, k: any) { return k } }",
+    ), [])
+    check("unused: read by code above it, or only by `typeof` in a type", unused(
+        "function f() { print(later) }", "const later = 1", "f()", "const shape = { x: 1 }", "export type Shape = typeof shape",
+    ), [])
+    check("unused: an overloaded function nothing calls", unused(
+        "function f(a: number): number", "function f(a: string): string", "function f(a: any): any { return a }",
+    ), ["1:10 f"])
+}
+
+// --- typechecks ------------------------------------------------------------
+{
+    const read = (typechecks?: unknown) => {
+        const { config, problems } = loadConfig(join(ROOT, "tilua.config.json"), host({ "tilua.config.json": JSON.stringify({ typechecks }) }))
+        return [config?.typechecks, problems.map(p => p.message)]
+    }
+    const off = TYPECHECK_DEFAULTS
+    const names = Object.keys(TYPECHECK_DEFAULTS).join(", ")
+    check("typechecks: as they default to, but for what the config turns on or off", [read(), read({}), read({ noUncheckedIndexedAccess: true, noImplicitAny: false })],
+        [[off, []], [off, []], [{ ...off, noUncheckedIndexedAccess: true, noImplicitAny: false }, []]])
+    check("typechecks: one that is not there, or not true or false, is said", [read({ strictt: true }), read({ noUncheckedIndexedAccess: 1 }), read(true)], [
+        [off, [`Unknown option 'strictt' in 'typechecks'. Options are: ${names}`]],
+        [off, ["'noUncheckedIndexedAccess' must be true or false"]],
+        [off, ["'typechecks' must be an object, such as { \"noUncheckedIndexedAccess\": true }"]],
+    ])
+
+    const errorsOf = (code: string, on: boolean): string[] => {
+        const program = parse(code)
+        const scopes = analyzeScopes(program)
+        return analyzeTypes(program, scopes, { typechecks: { noUncheckedIndexedAccess: on } }).diagnostics.map(d => `${d.node.line.start} ${d.message}`)
+    }
+    const head = "declare c: boolean\ndeclare i: number\ndeclare k: string\ndeclare xs: number[]\ndeclare map: { [string]: { n: number } }\n"
+    /** What the check adds, by line under `head`; nothing may be wrong without it. */
+    const added = (name: string, code: string, expected: string[]): void => {
+        check(`${name} (off)`, errorsOf(head + code, false), [])
+        check(name, errorsOf(head + code, true).map(m => m.replace(/^\d+/, n => String(Number(n) - 5))), expected)
+    }
+    const nilNumber = "Type 'number | nil' is not assignable to 'number'"
+    added("indexed access: an element, a map's value and a destructured place may be nil", [
+        "const a: number = xs[1]", "const b: number = xs[i]", "const d = map[k].n", "const e = map.some.n",
+        "const [f] = xs", "const g: number = f", "const { some } = map", "const h = some.n",
+    ].join("\n"), [
+        `1 ${nilNumber}`, `2 ${nilNumber}`,
+        "3 'map[k]' is possibly nil. Check it first, or use '?.' / '?:'",
+        "4 'map.some' is possibly nil. Check it first, or use '?.' / '?:'",
+        `6 ${nilNumber}`, "8 'some' is possibly nil. Check it first, or use '?.' / '?:'",
+    ])
+    added("indexed access: tested, defaulted or read on with `?.`, it is there", [
+        "if (xs[i]) { const a: number = xs[i] }", "const b: number = xs[1] ?? 0", "const d: number | nil = map[k]?.n",
+        "if (not map[k]) { map[k] = { n: 1 } }", "const e: number = map[k].n", "const [f = 1] = xs", "const g: number = f",
+        "const held = map[k]", "if (held) { const h: number = held.n }", "if (k in map) { const j: number = map[k].n }",
+    ].join("\n"), [])
+    added("indexed access: what is declared, or walked, is there", [
+        "const pair: [number, string] = [1, \"a\"]", "const a: number = pair[1]", "const [b, d] = pair", "const e: string = d",
+        "const o: { n: number, [string]: number } = { n: 1 }", "const f: number = o.n", "const g: number = o[\"n\"]",
+        "for (const x of xs) { const h: number = x }", "for (const [_i, v] of ipairs(xs)) { const j: number = v }",
+        "const l: number = xs.length", "const m = xs:map(x => x + 1)", "type E = number[][number]", "const q: E = 1", "const r = q + 1",
+    ].join("\n"), [])
+    added("indexed access: a tuple by a number that is not known, or past its places", [
+        "declare t: [number, ...number[]]", "const a: number = t[1]", "const b: number = t[2]", "const d: number = t[i]",
+    ].join("\n"), [`3 ${nilNumber}`, `4 ${nilNumber}`])
+    added("indexed access: an assignment takes what the slot holds", [
+        "xs[i] = 1", "const a: number = xs[i]", "map[k] = { n: 1 }", "const b: number = map[k].n",
+    ].join("\n"), [])
+    check("indexed access: what is put in a slot found empty is read as what the slot holds", errorsOf(
+        `${head}declare kinds: { [string]: { kind: "a" | "b" } }\nif (not kinds[k]) { kinds[k] = { kind: "a" } }\nconst b: "a" | "b" = kinds[k].kind`, true), [])
+    check("indexed access: `xs[i] += 1` reads before it writes", [errorsOf(`${head}xs[i] += 1`, false).length, errorsOf(`${head}xs[i] += 1`, true).length], [0, 1])
+    check("a slot written on one way through is still a slot after it", [
+        errorsOf(`${head}if (c) { xs[i] = 5 }\nconst v: string = xs[i]`, false),
+        errorsOf(`${head}if (c) { xs[i] = 5 }\nconst v: string = xs[i]`, true),
+        errorsOf(`${head}declare o: { list: number[] }\nif (c) { o.list[i] = 5 }\nconst v: string = o.list[i]`, false),
+    ], [["7 Type 'number' is not assignable to 'string'"], ["7 Type 'number | nil' is not assignable to 'string'"], ["8 Type 'number' is not assignable to 'string'"]])
+}
+
+{
+    /** What is said with one check on, and with it off. */
+    const both = (name: keyof typeof TYPECHECK_DEFAULTS, ...lines: string[]): [on: string[], off: string[]] => {
+        const said = (on: boolean): string[] => {
+            const program = parse(lines.join("\n"))
+            return analyzeTypes(program, analyzeScopes(program), { typechecks: { [name]: on } }).diagnostics
+                .map(d => `${d.node.line.start}-${d.node.line.end} ${/'([^']+)'/.exec(d.message)?.[1] ?? d.message}`)
+        }
+        return [said(true), said(false)]
+    }
+    check("noImplicitAny", both("noImplicitAny", "function f(a, c: number, b = 1) { print(a, b, c) }", "const g = (x) => x", "const h: (n: number) => number = n => n + 1"),
+        [["1-1 a", "2-2 x"], []])
+    check("strictPropertyInitialization", both("strictPropertyInitialization",
+        "class A { x: number", "y: number | nil", "z: number", "constructor() { this.z = 1 } }"), [["1-1 x"], []])
+    check("useUnknownInCatchVariables", both("useUnknownInCatchVariables",
+        "try { print(1) } catch (e) { const s: string = e }", "try { print(1) } catch (e: any) { const s: string = e }",
+        "try { print(1) } catch (e: unknown) { const s: string = e }"), [["1-1 unknown", "3-3 unknown"], ["3-3 unknown"]])
+    check("allowUnreachableCode", both("allowUnreachableCode", "function f() {", "return 1", "print(2)", "print(3)", "}"),
+        [[], ["3-4 Unreachable code detected"]])
+    check("noPropertyAccessFromIndexSignature", both("noPropertyAccessFromIndexSignature",
+        "declare m: { known: number, [string]: number }", "declare o: { [string]: number } | nil", "declare both: { a: number } & { [string]: number }",
+        "print(m.known, m[\"other\"], both.a)", "print(m.other)", "m.other = 1", "print(o?.x)", "print(both.b)", "print([1].length)",
+        "for (i = 1, 2) { print(m.again) }"), [["5-5 other", "6-6 other", "7-7 x", "8-8 b", "10-10 again"], []])
+    const path = "Not every path returns a value: write"
+    check("noImplicitReturns", both("noImplicitReturns",
+        "declare c: boolean",
+        "function a(): number | nil { if (c) { return 1 } }",
+        "function b() { if (c) { return 1 } }",
+        "function d(): number | nil { if (c) { return }",
+        "return 1 }",
+        "function e() { if (c) { return } print(1) }",
+        "function f(): void { if (c) { return } }",
+        "function g(): number | nil { if (c) { return 1 } else { return nil } }",
+        "function h(): any { if (c) { return 1 } }",
+        "function i() { if (c) { return 1 } error(\"no\") }",
+        "function j() { const k = () => { return 1 } print(k) }",
+        "const l = () => { if (c) { return 1 } }",
+        "class M { function n(): number | nil { while (c) { return 1 } } }",
+    ).map(said => said.map(s => s.replace("return nil", path))), [[`2-2 ${path}`, `3-3 ${path}`, `4-4 ${path}`, `12-12 ${path}`, `13-13 ${path}`], []])
+    check("noImplicitOverride", both("noImplicitOverride",
+        "abstract class A { x: number = 1", "function f() {}", "function g() {}", "abstract function h(): number }",
+        "class B extends A { x: number = 2", "function f() {}", "override function g() {}", "function h(): number { return 1 }", "function own() {} }",
+    ), [["5-5 x", "6-6 f"], []])
+    const names = ["import { a } from \"./m\"", "const b = 1", "type T = number", "export function f(p: number, _q: number) {}", "const _c = 1"]
+    check("noUnusedLocals", both("noUnusedLocals", ...names), [["1-1 a", "2-2 b", "3-3 T"], []])
+    check("noUnusedParameters", both("noUnusedParameters", ...names, "export const g = ({ k }: { k: number }) => 1"), [["4-4 p", "6-6 k"], []])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

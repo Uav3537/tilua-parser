@@ -54,6 +54,9 @@ export interface Binding {
     /** Every Identifier *usage* resolved to this binding (does not include
      *  `declarationNode` itself). */
     readonly references: Identifier[]
+    /** Whether anything reads it: not a write, and not a function or class
+     *  naming itself. What `unusedNames` goes by. */
+    isRead?: boolean
     /** Where documentation names it: `@param name`, `@deprecated name`. No
      *  use of it, but a rename has to reach them. */
     docReferences?: Identifier[]
@@ -270,7 +273,7 @@ class Analyzer {
     private readonly hoisted = new Map<Identifier, number>()
     /** Names that resolved to a global from code that runs later, with the
      *  scope they were read in. */
-    private readonly deferredGlobals: { node: Identifier; scope: Scope; assignment: boolean; depth: number }[] = []
+    private readonly deferredGlobals: { node: Identifier; scope: Scope; assignment: boolean; read: boolean; depth: number }[] = []
 
     private hoistFunctions(block: Block, scope: Scope): void {
         for (const statement of block.statements) {
@@ -318,10 +321,10 @@ class Analyzer {
         })
     }
 
-    private noteDeferred(identifier: Identifier, scope: Scope, id: BindingId, assignment: boolean): void {
+    private noteDeferred(identifier: Identifier, scope: Scope, id: BindingId, assignment: boolean, read = !assignment): void {
         if (this.functionDepth === 0 && this.typeQueryDepth === 0) return
         if (this.bindings.get(id)!.kind !== "global") return
-        this.deferredGlobals.push({ node: identifier, scope, assignment, depth: this.functionDepth })
+        this.deferredGlobals.push({ node: identifier, scope, assignment, read, depth: this.functionDepth })
     }
 
     /** Point each deferred read of a global at the declaration of that name
@@ -329,7 +332,7 @@ class Analyzer {
      *  that reads it. Such code runs after the declaration has: a closure
      *  written inside a value reads the name the value is bound to. */
     private resolveForwardReferences(): void {
-        for (const { node, scope, assignment, depth } of this.deferredGlobals) {
+        for (const { node, scope, assignment, read, depth } of this.deferredGlobals) {
             const localId = this.lookup(scope, node.name)
             const globalId = this.bindingOf.get(node)
             if (localId === undefined || globalId === undefined || localId === globalId) continue
@@ -343,6 +346,7 @@ class Analyzer {
             }
             this.bindingOf.set(node, localId)
             this.bindings.get(localId)!.references.push(node)
+            if (read) this.markRead(localId)
             if (assignment) this.checkConstAssign(localId, node)
             else if (this.typeQueryDepth === 0) {
                 this.checkTypeOnly(localId, node)
@@ -393,6 +397,7 @@ class Analyzer {
         }
         const id = this.nextId++
         this.bindings.set(id, { id, name, kind, declarationNode: node, references: [], isConst, declaredBy })
+        if (this.bodiless) this.markRead(id)
         this.declaredDepth.set(id, this.functionDepth)
         scope.declarations.set(name, id)
         return id
@@ -429,16 +434,36 @@ class Analyzer {
         return id
     }
 
+    /** The functions and classes whose bodies enclose the walk: naming one of
+     *  them from inside itself is no use of it. */
+    private readonly insideOf: BindingId[] = []
+    /** In an `abstract` method, whose parameters have no body to be read in. */
+    private bodiless = false
+
+    private markRead(id: BindingId): void {
+        if (!this.insideOf.includes(id)) this.bindings.get(id)!.isRead = true
+    }
+
+    private visitInside(name: Identifier, scope: Scope, visit: () => void): void {
+        this.insideOf.push(scope.declarations.get(name.name)!)
+        try {
+            visit()
+        } finally {
+            this.insideOf.pop()
+        }
+    }
+
     /** Record a variable-usage Identifier as resolved to `scope`'s view of
-     *  its name. */
-    private reference(scope: Scope, identifier: Identifier): void {
+     *  its name. `read` is false where the name is only written. */
+    private reference(scope: Scope, identifier: Identifier, read = true): void {
         const id = this.resolve(scope, identifier.name)
         this.bindingOf.set(identifier, id)
         this.bindings.get(id)!.references.push(identifier)
+        if (read) this.markRead(id)
         this.scopeOf.set(identifier, scope)
         if (this.typeQueryDepth === 0) this.checkTypeOnly(id, identifier)
         this.checkUseBeforeDefine(identifier, id)
-        this.noteDeferred(identifier, scope, id, false)
+        this.noteDeferred(identifier, scope, id, false, read)
     }
 
     /** Inside `typeof x` in a type, where a type-only import may be named. */
@@ -528,7 +553,13 @@ class Analyzer {
                     if (p.default) this.visitExpression(p.default, evalScope)
                     this.declarePattern(scope, p.value, kind, evalScope, isConst)
                 }
-                if (target.rest) this.declarePattern(scope, target.rest, kind, evalScope, isConst)
+                if (target.rest) {
+                    // Named to be kept out of the rest, which is use enough.
+                    for (const p of target.properties) {
+                        if (p.value.type === "IdentifierPattern") this.markRead(scope.declarations.get(p.value.name)!)
+                    }
+                    this.declarePattern(scope, target.rest, kind, evalScope, isConst)
+                }
                 return
             case "ArrayPattern":
                 for (const el of target.elements) {
@@ -615,19 +646,19 @@ class Analyzer {
                 // Every other line of an overload set writes the name again;
                 // each of those is a use of the same binding.
                 for (const signature of stmt.signatures ?? []) {
-                    if (signature.name && signature.name !== stmt.name) this.reference(scope, signature.name)
+                    if (signature.name && signature.name !== stmt.name) this.reference(scope, signature.name, false)
                 }
-                if (stmt.implementationName) this.reference(scope, stmt.implementationName)
+                if (stmt.implementationName) this.reference(scope, stmt.implementationName, false)
                 for (const signature of stmt.signatures ?? []) this.visitSignature(signature, scope)
                 this.noteDocs(stmt.docs, scope, stmt.func)
-                this.visitFunctionBody(stmt.func, scope)
+                this.visitInside(stmt.name, scope, () => this.visitFunctionBody(stmt.func, scope))
                 return
             }
 
             case "ClassDeclaration": {
                 this.noteDocs(stmt.docs, scope)
                 if (!this.hoisted.has(stmt.name)) this.declare(scope, stmt.name.name, "local", stmt.name, true, "class")
-                this.visitClassBody(stmt, scope)
+                this.visitInside(stmt.name, scope, () => this.visitClassBody(stmt, scope))
                 return
             }
 
@@ -673,7 +704,7 @@ class Analyzer {
             case "CompoundAssignmentStatement": {
                 this.visitExpression(stmt.value, scope)
                 if (stmt.target.type === "Identifier") {
-                    this.reference(scope, stmt.target)
+                    this.reference(scope, stmt.target, false)
                     const id = this.bindingOf.get(stmt.target)
                     if (id !== undefined) this.checkConstAssign(id, stmt.target)
                 } else {
@@ -753,7 +784,7 @@ class Analyzer {
                     const param = stmt.handler.param
                     if (param) {
                         if (param.typeAnnotation) this.visitType(param.typeAnnotation, scope)
-                        this.declare(handlerScope, param.name, "local", param)
+                        this.markRead(this.declare(handlerScope, param.name, "local", param))
                     }
                     this.visitBlock(stmt.handler.body, handlerScope)
                 }
@@ -859,6 +890,7 @@ class Analyzer {
                         if (id === undefined) continue
                         this.bindingOf.set(specifier.local, id)
                         this.bindings.get(id)!.references.push(specifier.local)
+                        this.markRead(id)
                     }
                 }
                 return
@@ -975,7 +1007,9 @@ class Analyzer {
                     break
                 case "ClassMethod":
                     for (const signature of member.signatures ?? []) this.visitSignature(signature, scope, names)
+                    this.bodiless = member.isAbstract === true
                     this.visitFunctionBody(member.func, scope, member.func.isMethod)
+                    this.bodiless = false
                     break
                 case "ClassAccessor":
                 case "ClassConstructor":
@@ -1112,7 +1146,7 @@ class Analyzer {
                 // A named class expression can name itself inside its own body
                 // and nowhere else, as in JavaScript.
                 const inner = childScope(scope)
-                if (expr.name) this.declare(inner, expr.name.name, "local", expr.name, true, "class")
+                if (expr.name) this.markRead(this.declare(inner, expr.name.name, "local", expr.name, true, "class"))
                 this.visitClassBody(expr, inner)
                 return
             }

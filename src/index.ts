@@ -8,9 +8,11 @@ export * from '@lexer/token'
 export * from '@ast/nodes'
 import { analyzeScopes, getBinding, isGlobal, isUnassignedGlobal, LANGUAGE_GLOBALS } from '@ast/analyzeScopes'
 export type { ScopeAnalysis, ScopeDiagnostic, Binding, BindingId, BindingKind } from '@ast/analyzeScopes'
+export { unusedNames, type UnusedName } from '@ast/unusedNames'
 import { analyzeTypes, analyzeModule } from '@ast/analyzeTypes'
 import { classesOf, exportsFingerprint } from '@ast/exportsFingerprint'
 export type { TypeAnalysis, AnalyzeTypesOptions, TypeDiagnostic, ModuleExports, ExportedType, TypedModule } from '@ast/analyzeTypes'
+export { TYPECHECK_DEFAULTS, type TypeChecks } from '@ast/typechecks'
 export * from '@ast/typeModel'
 // The language's own utility types (`Partial`, `ReturnType`, ...) are built
 // in; see `PRELUDE_SOURCE`. So is Lua's standard library — `print`, `pairs`,
