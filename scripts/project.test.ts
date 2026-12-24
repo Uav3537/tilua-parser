@@ -8,7 +8,7 @@
 import { join, resolve, sep } from "node:path"
 import {
     findConfig, loadConfig, resolveTypeLibraries, libraryModuleIndex, libraryGlobals, isModuleLibrary, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
-    parse, parseWithRecovery, analyzeScopes, unusedNames, analyzeTypes, analyzeModule, moduleValue, formatType, typeKey, withoutAliasName, applyDirectives, TYPECHECK_DEFAULTS,
+    parse, parseWithRecovery, substitute, typeParam, type Type, analyzeScopes, unusedNames, analyzeTypes, analyzeModule, moduleValue, formatType, typeKey, withoutAliasName, applyDirectives, TYPECHECK_DEFAULTS,
     type Docs, type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
     union, difference, literal, unknownType, numberType, nilType, PRELUDE_SOURCE,
@@ -7145,6 +7145,29 @@ function g() {
     }
     check("resolveRequire: what a require gives", ["const n = require(\"./m\").a", "const n = require(1)", "function require(s: string): string { return s }\nconst n = require(\"./m\")"].map(typeOfN),
         ["1", "unknown", "string"])
+}
+
+// --- generic functions are the same whatever their parameters are called ---
+{
+    const wrong = (source: string): number => {
+        const program = parse(source)
+        return analyzeModule(program, analyzeScopes(program), {}).check().diagnostics.length
+    }
+    check("generic functions: other names", [
+        "declare f: <U>(x: U) => U\nconst g: <V>(x: V) => V = f",
+        "declare f: <A, B>(a: A, b: B) => A\nconst g: <B, A>(a: B, b: A) => B = f",
+        "declare f: <U extends string | number>(x: U) => U\nconst g: <V extends string>(x: V) => V = f",
+        "interface P<T> { map: <U>(self: P<T>, f: (v: T) => U) => P<U> }\ninterface Q<T> { map: <V>(self: P<T>, f: (v: T) => V) => P<V> }\ndeclare q: Q<number>\nconst p: P<number> = q",
+    ].map(wrong), [0, 0, 0, 0])
+    check("generic functions: other types", [
+        "declare f: <A, B>(a: A, b: B) => A\nconst g: <C, D>(a: C, b: D) => D = f",
+        "declare f: <A, B>(a: A, b: B) => A\nconst g: <B, A>(a: B, b: A) => A = f",
+        "declare f: <U extends string>(x: U) => U\nconst g: <V>(x: V) => V = f",
+        "function o<U>(u: U, f: <V>(x: V) => V) {\n    const g: <W>(x: W) => U = f\n}",
+        "declare id: <U>(x: U) => U\nfunction o<U>(u: U) {\n    const k: <V>(x: V) => U = id\n}",
+    ].map(wrong), [1, 1, 1, 1, 1])
+    const method: Type = { kind: "function", params: [{ type: typeParam("T") }], returns: typeParam("U"), typeParams: ["U"] }
+    check("generic functions: what is put in keeps its own name", formatType(substitute(method, new Map([["T", typeParam("U")]]))), "<U2>(U) => U2")
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

@@ -17,6 +17,10 @@ export function classesOf(libs: readonly Program[]): Set<string> {
     return names
 }
 
+/** Types this far inside each other are taken for one without an end, as
+ *  `Tree<{ T }>` inside `Tree<T>` is. Far below what the stack holds. */
+const MAX_DEPTH = 800
+
 /**
  * Everything a module's exports say, as a string: equal strings, equal
  * exports, as far as any module importing them could tell.
@@ -41,8 +45,17 @@ export function exportsFingerprint(exports: ModuleExports, libraryClasses: Reado
         if (id === undefined) ids.set(value, id = ids.size)
         return id
     }
+    let depth = 0
     const write = (value: unknown): boolean => {
-        if (out.length > limit) return false
+        if (out.length > limit || depth > MAX_DEPTH) return false
+        depth++
+        try {
+            return writeValue(value)
+        } finally {
+            depth--
+        }
+    }
+    const writeValue = (value: unknown): boolean => {
         if (value === null || typeof value !== "object") {
             out.push(typeof value === "function" ? "fn" : value === undefined ? "u" : JSON.stringify(value))
             return true

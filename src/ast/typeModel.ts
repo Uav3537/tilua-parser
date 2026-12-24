@@ -659,6 +659,38 @@ export function fn(
 // substitution — resolve typeParam nodes against a bindings map
 // ============================================================
 
+/** `f` with its own type parameters renamed where what is put in mentions
+ *  another one of that name: `T` as an outer `U` in `<U>(x: T) => U` is
+ *  `<U2>(x: U) => U2`. */
+function clearOf(f: FunctionType, subst: Map<string, Type>): FunctionType {
+    const own = f.typeParams
+    if (!own?.length) return f
+    const given = [...subst].filter(([name, type]) => !own.includes(name) && containsTypeParam(type)).map(([, type]) => type)
+    if (given.length === 0) return f
+    const isTaken = (name: string): boolean => given.some(type => mentionsParam(type, name))
+    if (!own.some(isTaken)) return f
+    const renamed = new Map<string, Type>()
+    const names = own.map(name => {
+        if (!isTaken(name)) return name
+        let free = name
+        for (let n = 2; free === name || own.includes(free) || isTaken(free) || mentionsParam(f, free); n++) free = `${name}${n}`
+        return free
+    })
+    own.forEach((name, i) => {
+        if (names[i] !== name) renamed.set(name, typeParam(names[i], f.typeParamConstraints?.[name]))
+    })
+    const byName = <T>(of: Record<string, T> | undefined, value: (type: T) => T) => of && Object.fromEntries(
+        Object.entries(of).map(([name, type]) => [names[own.indexOf(name)] ?? name, value(type)]))
+    const open = substitute({ ...f, typeParams: undefined, typeParamDefaults: undefined, typeParamConstraints: undefined }, renamed) as FunctionType
+    const constraints = byName(f.typeParamConstraints, type => substitute(type, renamed))
+    return {
+        ...open,
+        typeParams: names,
+        typeParamDefaults: byName(f.typeParamDefaults, type => type && substitute(type, renamed)),
+        ...constraints && { typeParamConstraints: constraints },
+    }
+}
+
 export function substitute(t: Type, subst: Map<string, Type>): Type {
     if (subst.size === 0) return t
     // Nothing to replace: return the type as it stands rather than deep-copying
@@ -712,6 +744,8 @@ export function substitute(t: Type, subst: Map<string, Type>): Type {
             return out
         }
         case "function": {
+            const clear = clearOf(t, subst)
+            if (clear !== t) return substitute(clear, subst)
             // Don't substitute a function's own generic params (they shadow).
             const inner = t.typeParams
                 ? new Map([...subst].filter(([k]) => !t.typeParams!.includes(k)))
@@ -1623,7 +1657,7 @@ function isAssignableInner(a: Type, b: Type): boolean {
         // pass, as TypeScript instantiates it — `<T>(x: T) => T` is a
         // `(x: number) => number`.
         const given = a.typeParams?.length && !b.typeParams?.length ? instantiatedFor(a, b) : a
-        return isFunctionAssignable(laidOut(given), laidOut(b))
+        return isFunctionAssignable(laidOut(given), laidOut(namedAs(b, a)))
     }
     if (b.kind === "typeParam") return false
     if (a.kind === "genericRef" || b.kind === "genericRef") {
@@ -1967,7 +2001,7 @@ const freeParamCache = new WeakMap<object, boolean>()
 export function containsTypeParam(t: Type, seen?: Set<Type>, bound?: Set<string>): boolean {
     // Outermost call on a closed question: cacheable, and worth caching —
     // the reducer asks this of the same large types over and over.
-    const cacheable = !seen?.size && !bound?.size && !seekingThis
+    const cacheable = !seen?.size && !bound?.size && seeking === undefined
     if (cacheable) {
         // Asked too often to look up what the kind already answers, or to
         // make the sets before knowing they are needed.
@@ -2007,9 +2041,9 @@ let closedWalk: Type[] | undefined
  *  as known as any other. */
 export const THIS_TYPE = "this"
 
-/** Set while `mentionsThis` walks a type: then `this` is the one parameter
- *  that counts. */
-let seekingThis = false
+/** Set while `mentionsThis` or `mentionsParam` walks a type: then this name is
+ *  the one parameter that counts. */
+let seeking: string | undefined
 const thisCache = new WeakMap<object, boolean>()
 
 /** Does `t` mention the polymorphic `this` — outside a class, whose members
@@ -2017,14 +2051,26 @@ const thisCache = new WeakMap<object, boolean>()
 export function mentionsThis(t: Type): boolean {
     const hit = thisCache.get(t)
     if (hit !== undefined) return hit
-    const was = seekingThis
-    seekingThis = true
+    const was = seeking
+    seeking = THIS_TYPE
     try {
         const result = containsFreeTypeParam(t, new Set(), new Set())
         thisCache.set(t, result)
         return result
     } finally {
-        seekingThis = was
+        seeking = was
+    }
+}
+
+/** Does `t` mention a type parameter called `name` that it does not bind? */
+function mentionsParam(t: Type, name: string): boolean {
+    if (!containsTypeParam(t)) return false
+    const was = seeking
+    seeking = name
+    try {
+        return containsFreeTypeParam(t, new Set(), new Set())
+    } finally {
+        seeking = was
     }
 }
 
@@ -2035,14 +2081,14 @@ export function withThis(t: Type, receiver: Type): Type {
 
 function containsFreeTypeParam(t: Type, seen: Set<Type>, bound: Set<string>): boolean {
     if (seen.has(t)) return false
-    if (closedWalk && bound.size === 0 && !seekingThis) {
+    if (closedWalk && bound.size === 0 && seeking === undefined) {
         const hit = freeParamCache.get(t)
         if (hit !== undefined) return hit
         closedWalk.push(t)
     }
     seen.add(t)
     switch (t.kind) {
-        case "typeParam": return seekingThis ? t.name === THIS_TYPE : !bound.has(t.name) && t.name !== THIS_TYPE
+        case "typeParam": return seeking !== undefined ? t.name === seeking && !bound.has(t.name) : !bound.has(t.name) && t.name !== THIS_TYPE
         case "infer": return !bound.has(t.name) || (!!t.constraint && containsTypeParam(t.constraint, seen, bound))
         case "array": return containsTypeParam(t.element, seen, bound)
         case "spread": return containsTypeParam(t.type, seen, bound)
@@ -2229,6 +2275,31 @@ function instantiatedFor(f: FunctionType, target: FunctionType): FunctionType {
         if (!read || (bound && !isAssignable(read, bound))) found.set(name, bound ?? unknownType)
     }
     return substitute({ ...f, typeParams: undefined, typeParamDefaults: undefined }, found) as FunctionType
+}
+
+/** `f` with its type parameters called what `other` calls its own: `<U>(x: U) =>
+ *  U` and `<V>(x: V) => V` are the same type. `f` itself where they do not pair
+ *  up, or where a caller of `f` may pick what `other` does not allow. */
+function namedAs(f: FunctionType, other: FunctionType): FunctionType {
+    const own = f.typeParams ?? [], names = other.typeParams ?? []
+    if (own.length === 0 || own.length !== names.length || own.every((name, i) => name === names[i])) return f
+    const [mine, theirs] = [f, other].map(g => {
+        const found = new Map<string, Type>()
+        for (const part of [...g.params.map(p => p.type), g.varargs, g.returns]) collectTypeParams(part, found)
+        for (const [name, bound] of Object.entries(g.typeParamConstraints ?? {})) found.set(name, bound)
+        return found
+    })
+    const renamed = new Map<string, Type>()
+    // One of another function around this, which only shares the name.
+    for (const name of names) if (!own.includes(name)) renamed.set(name, typeParam(`${name}'`, mine.get(name)))
+    own.forEach((name, i) => renamed.set(name, typeParam(names[i], mine.get(name))))
+    for (const [i, name] of own.entries()) {
+        const wanted = theirs.get(names[i])
+        const bound = mine.get(name)
+        if (wanted && !(bound && isAssignable(substitute(bound, renamed), wanted))) return f
+    }
+    const { typeParamConstraints, typeParamDefaults, ...open } = f
+    return { ...substitute({ ...open, typeParams: undefined }, renamed) as FunctionType, typeParams: names }
 }
 
 /** `f` with its own type parameters replaced by their constraints (`unknown`
