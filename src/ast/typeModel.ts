@@ -1031,6 +1031,36 @@ function memberKey(t: Type): string {
     }
 }
 
+/** What tells most types apart without printing them: two of different
+ *  outlines have different `memberKey`s. Only a type with no name to go by has
+ *  one of its own — a named one may read as any other of that name does. */
+function outlineOf(t: Type): string {
+    if (hasShortKey(t)) return memberKey(t)
+    if (t.kind !== "object" || t.name || t.class || t.nameRef) return ""
+    return `{${t.properties.size}${t.indexer ? "+" : ""}`
+}
+
+/** Each of `types` once, by `memberKey`: where the first of its kind is, the
+ *  `last` or the first of them. Prints only what another could be the same
+ *  as. */
+function distinctMembers(types: readonly Type[], last: boolean): Type[] {
+    if (types.length < 2) return [...types]
+    const outlines = types.map(outlineOf)
+    const counts = new Map<string, number>()
+    for (const outline of outlines) counts.set(outline, (counts.get(outline) ?? 0) + 1)
+    const seen = new Map<string, Type>()
+    types.forEach((t, i) => {
+        const key = counts.get(outlines[i]) === 1 || hasShortKey(t) ? `:${outlines[i]}` : memberKey(t)
+        if (last || !seen.has(key)) seen.set(key, t)
+    })
+    return [...seen.values()]
+}
+
+/** Does `memberKey` answer for `t` without printing it? */
+function hasShortKey(t: Type): boolean {
+    return t.kind === "literal" || t.kind === "primitive" || t.kind === "any" || t.kind === "unknown" || t.kind === "never"
+}
+
 export function union(types: Type[]): Type {
     const deduped = (list: Type[]): Type[] => {
         const flat: Type[] = []
@@ -1043,16 +1073,13 @@ export function union(types: Type[]): Type {
         // with itself, most of them untouched by either branch.
         const distinct = flat.length < 2 ? flat : [...new Set(flat)]
         if (distinct.length < 2) return distinct.filter(t => t.kind !== "never")
-        // drop `never`, dedupe by structural key
-        const seen = new Map<string, Type>()
-        for (const t of distinct) {
-            if (t.kind === "never") continue
-            const key = memberKey(t)
-            if (!seen.has(key)) seen.set(key, t)
-        }
-        return [...seen.values()]
+        return distinctMembers(distinct.filter(t => t.kind !== "never"), false)
     }
-    const parts = deduped(mergeDifferences(deduped(types)))
+    const first = deduped(types)
+    const merged = mergeDifferences(first)
+    // Nothing merged leaves nothing new to flatten or dedupe — but a union
+    // written inside a union, which `deduped` flattens one level of at a time.
+    const parts = merged === first && !first.some(t => t.kind === "union") ? first : deduped(merged)
     // `any` and `unknown` are both absorbing: everything is assignable to
     // them, so a union with either is just that type. `any` wins over
     // `unknown`, matching TypeScript.
@@ -1142,12 +1169,8 @@ export function intersection(types: Type[]): Type {
     // `{ a: 1 }`. Beside a string it is a brand, and stays.
     const empty = (t: Type): boolean => t.kind === "object" && !t.properties.size && !t.indexer && !t.class && !t.name
     const dropEmpty = flat.some(t => t.kind === "object" && !empty(t))
-    const seen = new Map<string, Type>()
-    for (const t of flat) {
-        if (t.kind === "unknown" || (dropEmpty && empty(t))) continue
-        seen.set(memberKey(t), t)
-    }
-    const members = simplifyIntersection([...seen.values()])
+    const said = flat.filter(t => t.kind !== "unknown" && !(dropEmpty && empty(t)))
+    const members = simplifyIntersection(distinctMembers(said, true))
     if (members.length === 0) return unknownType
     if (members.length === 1) return members[0]
     return { kind: "intersection", types: members }
@@ -1941,18 +1964,19 @@ export function narrowFalsy(t: Type): Type {
  *  that object deferred forever. */
 const freeParamCache = new WeakMap<object, boolean>()
 
-export function containsTypeParam(
-    t: Type,
-    seen = new Set<Type>(),
-    bound = new Set<string>(),
-): boolean {
+export function containsTypeParam(t: Type, seen?: Set<Type>, bound?: Set<string>): boolean {
     // Outermost call on a closed question: cacheable, and worth caching —
     // the reducer asks this of the same large types over and over.
-    const cacheable = seen.size === 0 && bound.size === 0 && !seekingThis
+    const cacheable = !seen?.size && !bound?.size && !seekingThis
     if (cacheable) {
+        // Asked too often to look up what the kind already answers, or to
+        // make the sets before knowing they are needed.
+        if (t.kind === "primitive" || t.kind === "literal" || t.kind === "any" || t.kind === "unknown" || t.kind === "never") return false
         const hit = freeParamCache.get(t)
         if (hit !== undefined) return hit
     }
+    seen ??= new Set()
+    bound ??= new Set()
     if (!cacheable) return containsFreeTypeParam(t, seen, bound)
     const outer = closedWalk
     const walked: Type[] = []
@@ -2411,7 +2435,8 @@ export function brokenTypeArgument(f: FunctionType, reduce: (t: Type) => Type): 
 
 /** Every named type parameter a type mentions that carries a constraint. */
 function collectTypeParams(t: Type | undefined, out: Map<string, Type>, seen = new Set<Type>()): void {
-    if (!t || seen.has(t)) return
+    // What mentions none, as most of what is printed does, is not walked.
+    if (!t || seen.has(t) || (!containsTypeParam(t) && !mentionsThis(t))) return
     seen.add(t)
     switch (t.kind) {
         case "typeParam":

@@ -35,6 +35,11 @@ import type { ModuleExports } from "../ast/analyzeTypes"
 import type { BuildType } from "./config"
 
 export interface LoweringPlugin {
+    // A compiler may keep a file as an earlier build lowered it. The questions
+    // about a global or an import that this answered there are asked again —
+    // without the arguments' types — so what a library gathers from them is
+    // whole; `methodCall` is not, and has to answer from its question alone.
+
     /** Luau the plugin needs in the output, by a key it chooses. Each is a
      *  file's worth of source, emitted once, at the top of the output, only if
      *  `use` asked for it. Two names in it are filled in by the compiler:

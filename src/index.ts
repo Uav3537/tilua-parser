@@ -9,7 +9,7 @@ export * from '@ast/nodes'
 import { analyzeScopes, getBinding, isGlobal, isUnassignedGlobal, LANGUAGE_GLOBALS } from '@ast/analyzeScopes'
 export type { ScopeAnalysis, ScopeDiagnostic, Binding, BindingId, BindingKind } from '@ast/analyzeScopes'
 export { unusedNames, type UnusedName } from '@ast/unusedNames'
-import { analyzeTypes, analyzeModule } from '@ast/analyzeTypes'
+import { analyzeTypes, analyzeModule, moduleValue } from '@ast/analyzeTypes'
 import { classesOf, exportsFingerprint } from '@ast/exportsFingerprint'
 export type { TypeAnalysis, AnalyzeTypesOptions, TypeDiagnostic, ModuleExports, ExportedType, TypedModule } from '@ast/analyzeTypes'
 export { TYPECHECK_DEFAULTS, type TypeChecks } from '@ast/typechecks'
@@ -42,7 +42,7 @@ export {
     tokenize, LexError,
     parse, parseTokens, parseExpressionFromSource, parseWithRecovery, ParseError,
     analyzeScopes, getBinding, isGlobal, isUnassignedGlobal, LANGUAGE_GLOBALS,
-    analyzeTypes, analyzeModule, classesOf, exportsFingerprint,
+    analyzeTypes, analyzeModule, moduleValue, classesOf, exportsFingerprint,
 }
 
 export const tilua = {

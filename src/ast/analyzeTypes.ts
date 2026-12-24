@@ -1,13 +1,13 @@
 import type {
     BaseNode, Program, Block, Statement, Expression, TypeNode, TypeReference, MappedTypeNode,
     Identifier, FunctionBody, FunctionSignature, FunctionParameter, BindingTarget, IdentifierPattern, ImportStatement, GenericTypeParameter, VariableDeclaration,
-    ObjectPattern, ArrayPattern, ObjectPatternProperty, ReturnStatement, AssignmentStatement, MemberExpression, IndexExpression,
+    ObjectPattern, ArrayPattern, ObjectPatternProperty, ReturnStatement, AssignmentStatement, MemberExpression, IndexExpression, CallExpression,
     TableExpression, ArrayExpression, IfStatement, TypePredicateNode, DeclareClassStatement, DeclareStatement,
     ClassDeclaration, TypeAliasStatement, ExportTypeAliasStatement, ClassExpression, ClassLike, ClassMember,
     Docs, DocParam, DocReturns, GenericForStatement, MethodCallExpression, DeclareMetatableStatement, TryStatement, CatchClause, BinaryExpression, CompoundAssignmentStatement,
     InterpolatedStringExpression,
 } from "./nodes"
-import { LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeScopes"
+import { getBinding, LANGUAGE_GLOBALS, type ScopeAnalysis, type BindingId } from "./analyzeScopes"
 import { checkDocs, DocsIndex, type DocsContext, type NamedType } from "./checkDocs"
 import { docsOfAll } from "./docs"
 import { intrinsicDocs, preludeProgram } from "./prelude"
@@ -283,6 +283,10 @@ export interface AnalyzeTypesOptions {
      *  such module: the import is reported and its names are `any`. Without
      *  this option every import is `any` — a single file cannot know better. */
     resolveModule?: (specifier: string) => ModuleExports | undefined
+    /** The type of what a call of the global `require` gives, for a host that
+     *  can tell which file it loads (`moduleValue` makes one of a module's
+     *  exports). `undefined` leaves the call as `require` is declared. */
+    resolveRequire?: (call: CallExpression) => Type | undefined
     /** The type libraries that are modules (see `isModuleLibrary`), by each
      *  name an `import` may give them — `"zod"` and `"@tilua-types/zod"` —
      *  as their index in `libs`. What `resolveModule` finds for a name comes
@@ -447,6 +451,15 @@ class ExportTable<V> extends Map<string, V> {
     override [Symbol.iterator](): ReturnType<Map<string, V>[typeof Symbol.iterator]> {
         return this.entries()
     }
+}
+
+/** A module as one value: what `import * as M` names, `import("./m")` gives,
+ *  and a `require` of what it was compiled to returns. */
+export function moduleValue(exports: ModuleExports): Type {
+    const members: [string, ObjectProperty][] = [...exports.values]
+        .map(([name, type]) => [name, { type, optional: false, readonly: true, ...documented(exports.docsOf?.(name)) }])
+    if (exports.default) members.push(["default", { type: exports.default, optional: false, readonly: true }])
+    return objectType(members)
 }
 
 /** The exports of a checked module. */
@@ -1142,6 +1155,21 @@ const METAMETHOD_RETURNS: Record<string, Type> = {
     __tostring: stringType, __eq: booleanType, __lt: booleanType, __le: booleanType,
 }
 
+/** Does a `return` of the function `body` is of give a value? One in a
+ *  function written inside it is that function's. */
+function returnsValue(body: Block): boolean {
+    const visit = (node: unknown): boolean => {
+        if (!node || typeof node !== "object") return false
+        if (Array.isArray(node)) return node.some(visit)
+        const record = node as { type?: string; argument?: unknown; assignment?: unknown }
+        if (record.type === "FunctionBody") return false
+        if (record.type === "ReturnStatement") return !!(record.argument || record.assignment)
+        for (const key in record) if (key !== "line" && key !== "column" && visit(record[key as "type"])) return true
+        return false
+    }
+    return visit(body)
+}
+
 /** Every `this.name` a block assigns, anywhere in it. */
 function assignedFields(block: Block): Set<string> {
     const names = new Set<string>()
@@ -1280,12 +1308,59 @@ function meetCycle(depth: number): void {
     if (depth < cycle.head) cycle.head = depth
 }
 
+/** Types reducing would only rebuild as they are, in any module: made by
+ *  `reduceType`, with nothing in them left to work out. Each module asks to
+ *  reduce the types it imports, down to the last member of the largest, and
+ *  this is what lets one that was reduced where it was written be taken as it
+ *  is. A reference by name is never one: what it is depends on who asks. */
+const reducedTypes = new WeakSet<Type>()
+
+function isReduced(t: Type): boolean {
+    switch (t.kind) {
+        case "any": case "unknown": case "never": case "primitive": case "literal": case "typeParam": case "infer":
+            return true
+        default:
+            return reducedTypes.has(t)
+    }
+}
+
+/** Remember `t`, just made by `reduceType`, if everything in it is reduced. */
+function noteReduced(t: Type): void {
+    // What an alias or a call's own arguments add, reducing leaves out: a type
+    // that was read from somewhere, and not made, may have them still.
+    if (isReduced(t) || ("alias" in t && t.alias !== undefined)) return
+    let whole: boolean
+    switch (t.kind) {
+        case "array": whole = isReduced(t.element); break
+        case "pack": whole = isReduced(t.list); break
+        case "tuple": whole = t.elements.every(isReduced) && (!t.rest || isReduced(t.rest)); break
+        case "union": case "intersection":
+            whole = t.types.every(m => m.kind !== "union" && (m.kind !== "intersection" || !!m.name) && isReduced(m))
+                && (t.kind === "union" || !t.nameRef || t.nameRef.typeArguments.every(isReduced))
+            break
+        case "function":
+            // A whole-list rest is spread out once its list is known.
+            whole = !t.restIsWhole && !t.typeParamDefaults && !t.typeParamConstraints && !t.given
+                && t.params.every(p => isReduced(p.type))
+                && isReduced(t.returns) && (!t.varargs || isReduced(t.varargs))
+            break
+        case "object":
+            // A class is taken as it is: its members are not looked at.
+            whole = !!t.class || ((!t.indexer || (isReduced(t.indexer.key) && isReduced(t.indexer.value)))
+                && (!t.nameRef || t.nameRef.typeArguments.every(isReduced))
+                && [...t.properties.values()].every(p => isReduced(p.type)))
+            break
+        default: whole = false
+    }
+    if (whole) reducedTypes.add(t)
+}
+
 /** A map of types where an entry can be registered before its type exists:
  *  `get` resolves it on first use. Everything else a `Map` does works as
  *  usual, so a caller cannot tell — except in what it costs. The public alias
  *  map is one, and so is `bindingType`, for the globals a library declares. */
 class LazyMap<K, V = Type> extends Map<K, V> {
-    private readonly pending = new Map<K, () => V>()
+    private readonly pending = new Map<K, () => V | undefined>()
     /** The entries being resolved now, with the depth of each (`tracked`). */
     private readonly resolving = new Map<K, number>()
     /** Entries deferred all at once (`deferAll`): every name `names` lists
@@ -1297,10 +1372,18 @@ class LazyMap<K, V = Type> extends Map<K, V> {
      *  binding, and has no use for it. */
     private readonly taken = new Set<K>()
 
-    defer(name: K, resolve: () => V): void {
+    /** `resolve` answering `undefined` leaves `name` as if it were not here. */
+    defer(name: K, resolve: () => V | undefined): void {
         super.delete(name)
         if (this.fallback) this.taken.add(name)
         this.pending.set(name, resolve)
+    }
+
+    /** What `name` holds now, resolved only if the answer is asked for: what a
+     *  `defer` that may come to nothing falls back on. */
+    held(name: K): (() => V | undefined) | undefined {
+        const resolved = super.get(name)
+        return resolved !== undefined ? () => resolved : this.pending.get(name)
     }
 
     /** `defer` each of `names()` that `resolver` resolves — asked of a name
@@ -1323,7 +1406,7 @@ class LazyMap<K, V = Type> extends Map<K, V> {
             meetCycle(running)
             return undefined
         }
-        let pending = this.pending.get(name)
+        let pending: (() => V | undefined) | undefined = this.pending.get(name)
         if (!pending) {
             pending = this.fallbackFor(name)
             if (!pending) return undefined
@@ -1340,7 +1423,7 @@ class LazyMap<K, V = Type> extends Map<K, V> {
             }
         })
         // Found in the middle of a cycle: resolved again once it closes.
-        remember(depth, () => super.set(name, value), () => {
+        remember(depth, () => super.set(name, value as V), () => {
             if (super.get(name) !== value) return
             super.delete(name)
             if (!this.pending.has(name)) this.pending.set(name, resolve)
@@ -1908,7 +1991,7 @@ class TypeAnalyzer {
         // its names a meaning of its own. When it does not, they are resolved
         // once and shared: a project of forty files then reads the Roblox
         // class it names once rather than forty times.
-        const shared = shareableClasses(this.libs, this.program)
+        const shared = shareableClasses(this.libs, this.program, name => this.importsType(name))
         if (shared) {
             this.classTypes = shared.classTypes
             this.classMembers = shared.classMembers
@@ -2446,6 +2529,21 @@ class TypeAnalyzer {
                 this.diagnostics.push({ node: name, message: `Module '${source.value}' has no exported member '${name.name}'` })
             }
         }
+    }
+
+    /** Does an import bring `name` in as a type, or types under it? Yes, when
+     *  what it is imported from is not known. */
+    private importsType(name: string): boolean {
+        for (const stmt of this.program.body.statements) {
+            if (stmt.type !== "ImportStatement") continue
+            const imported = stmt.namespaceImport?.name === name ? "*"
+                : stmt.defaultImport?.name === name ? "default"
+                : stmt.specifiers.find(s => s.local.name === name)?.imported.name
+            if (imported === undefined) continue
+            const exports = imported !== "*" && this.resolving ? this.moduleFor(stmt.source.value) : undefined
+            if (!exports || exports.types.has(imported) || typesUnder(exports, imported).length) return true
+        }
+        return false
     }
 
     private registerImportedTypes(): void {
@@ -4459,6 +4557,7 @@ class TypeAnalyzer {
      *  reduced again after the next substitution. */
     private reduceType(t: Type): Type {
         if (this.reduceDepth > MAX_REDUCE_DEPTH) return anyType
+        if (isReduced(t)) return t
         // Reduction is a pure function of the type, and types are immutable,
         // so the answer is cacheable by identity. This is load-bearing: a
         // mapped type reduces its template once per key, and each reduction
@@ -4469,6 +4568,7 @@ class TypeAnalyzer {
         const depth = enter()
         try {
             const result = this.reduceTypeInner(t)
+            noteReduced(result)
             // A `keyof` still deferred here may only be waiting for its target
             // to finish resolving; caching it would keep it deferred for good.
             // One reduced in the middle of a cycle is kept until it closes.
@@ -5859,7 +5959,9 @@ class TypeAnalyzer {
             expected[i] = this.expectedArguments(written, fns as FunctionType[], selfOf, i)
             this.applyContext(a, expected[i])
             waits[i] = this.waitsOnInference(a, expected[i])
-            argTypes[i] = waits[i] ? this.quietly(() => this.infer(a, env)) : this.infer(a, env)
+            argTypes[i] = waits[i]
+                ? this.quietly(() => this.callbackShape(a, fns, this.placeOf(written, i) + selfOf(fns[0]), env) ?? this.infer(a, env))
+                : this.infer(a, env)
         })
         if (!waits.some(Boolean)) return argTypes
 
@@ -5884,6 +5986,22 @@ class TypeAnalyzer {
             argTypes[i] = this.infer(a, env)
         })
         return argTypes
+    }
+
+    /** The shape of a callback whose body has no say in it, without reading
+     *  the body. Where the one signature there is wants a callback that returns
+     *  something no type parameter is in — `(payload: Payload<K>) => void` —
+     *  only the callback's parameters can tell the call anything. Reading the
+     *  body for that read it twice, and the callbacks inside it twice again.
+     *  `undefined` when the body does matter. */
+    private callbackShape(arg: Expression, fns: readonly FunctionType[], at: number, env: FlowEnv): Type | undefined {
+        const callback = unwrapParens(arg)
+        if (callback.type !== "FunctionExpression" || fns.length !== 1) return undefined
+        const [f] = fns
+        const declared = at < f.params.length ? f.params[at].type : f.varargs
+        const wanted = declared && this.expand(declared)
+        if (wanted?.kind !== "function" || wanted.predicate || containsTypeParam(wanted.returns)) return undefined
+        return this.inferFunctionBody(callback.func, env, [anyType])
     }
 
     /** The type arguments a callback waiting on them is read with. The quiet
@@ -6700,20 +6818,32 @@ class TypeAnalyzer {
         const paramsOf = new Map<FunctionType, Type[]>()
         for (const f of fns) paramsOf.set(f, this.paramsAsCalled(f, argsOf(f)))
         written.forEach((arg, j) => {
-            const candidates: Type[] = []
+            const candidates: (Type | (() => Type | undefined))[] = []
             const place = this.placeOf(written, j)
             for (const f of fns) {
                 const i = place + selfOf(f)
                 const params = paramsOf.get(f)!
-                const param = i < params.length ? params[i]
-                    : f.restIsWhole ? this.restParamAsCalled(f, argsOf(f), i)
-                    : f.varargs
+                if (i >= params.length && f.restIsWhole) {
+                    const args = argsOf(f)
+                    candidates.push(() => this.restParamAsCalled(f, args, i))
+                    continue
+                }
+                const param = i < params.length ? params[i] : f.varargs
                 if (param) candidates.push(param)
             }
             // Joined when asked for: an overloaded method's parameters are
             // fresh types on every call, and printing them to dedupe was most
-            // of what a call cost — for an answer only some arguments read.
-            if (candidates.length) this.expectedTypeOf.defer(arg, () => union(candidates))
+            // of what a call cost — for an answer only some arguments read. A
+            // rest list is worked out then too: by an editor, most often, when
+            // no module's context is set. If it turns out to say nothing, what
+            // was expected before still is.
+            if (!candidates.length) return
+            const before = this.expectedTypeOf.held(arg)
+            this.expectedTypeOf.defer(arg, () => {
+                const found = this.inContext(() => this.silently(() =>
+                    candidates.flatMap(c => (typeof c === "function" ? c() ?? [] : c))))
+                return found.length ? union(found) : before?.()
+            })
         })
     }
 
@@ -7222,17 +7352,17 @@ class TypeAnalyzer {
     ): void {
         if (signatures?.length) {
             bind(intersection(signatures.map(s => this.signatureToFnType(s))))
-        } else if (
-            !func.returnType && !func.predicate && name !== undefined &&
-            !mentionsName(func, name) && !this.closureReadsAhead(func.body)
-        ) {
+            this.visitFunctionBody(func, env)
+            return
+        }
+        const readsAhead = !func.returnType && !func.predicate && this.closureReadsAhead(func.body)
+        if (!func.returnType && !func.predicate && name !== undefined && !mentionsName(func, name) && !readsAhead) {
             const returned: Type[] = []
             this.visitFunctionBody(func, env, returned)
             bind(this.inferFunctionBody(func, env, returned))
             return
-        } else {
-            bind(this.inferFunctionBody(func, env))
         }
+        bind(this.inferFunctionBody(func, env, undefined, readsAhead))
         this.visitFunctionBody(func, env)
     }
 
@@ -7263,8 +7393,12 @@ class TypeAnalyzer {
      *  collected from its `return`s: a function expression is walked before
      *  its type is asked for, so there is nothing left to guess, and walking
      *  the body a second time only to read them made every callback nested in
-     *  another cost twice its parent's. */
-    private inferFunctionBody(func: FunctionBody, env: FlowEnv, visited?: readonly Type[]): Type {
+     *  another cost twice its parent's.
+     *
+     *  A body no `return` of which gives a value returns `nil`, whatever is in
+     *  it, and is not walked — unless `walk` says the types of its locals are
+     *  wanted too. Every importer of such a function asks for its type. */
+    private inferFunctionBody(func: FunctionBody, env: FlowEnv, visited?: readonly Type[], walk = false): Type {
         const names = func.generics.map(g => g.name)
         return this.withTypeParams(func.generics, () => {
             const params = func.params.flatMap(p => {
@@ -7309,6 +7443,8 @@ class TypeAnalyzer {
                 returns = visited.length
                     ? this.joinReturns([...visited])
                     : this.withVarargs(func, () => this.silently(() => this.inferReturnType(func.body, bodyEnv)))
+            } else if (!walk && !returnsValue(func.body)) {
+                returns = nilType
             } else {
                 // Walk the body once, silently, so locals have types before the
                 // `return` expressions are read — otherwise `local r = f()
@@ -9002,10 +9138,7 @@ class TypeAnalyzer {
                     }
                     return anyType
                 }
-                const members: [string, ObjectProperty][] = [...exports.values]
-                    .map(([name, type]) => [name, { type, optional: false, readonly: true, ...documented(exports.docsOf?.(name)) }])
-                if (exports.default) members.push(["default", { type: exports.default, optional: false, readonly: true }])
-                return objectType(members)
+                return moduleValue(exports)
             }
 
             case "TypeAssertionExpression": {
@@ -9228,7 +9361,8 @@ class TypeAnalyzer {
                 // instance: it takes the base's parameters and returns nothing.
                 if (expr.callee.type === "SuperExpression") return this.inferSuperCall(expr, env)
                 const { type: callee, shortCircuits } = this.chainObject(expr, expr.callee, env)
-                return this.chainResult(expr, this.inferCall(expr, callee, env), shortCircuits)
+                const result = this.inferCall(expr, callee, env)
+                return this.chainResult(expr, this.requiredType(expr) ?? result, shortCircuits)
             }
 
             case "ClassExpression":
@@ -9321,6 +9455,16 @@ class TypeAnalyzer {
         const bound = this.overloadsOf(method.type).map(f =>
             this.takesSelf(f) ? fn(f.params.slice(1), f.returns, f.varargs, f.typeParams) : f)
         return bound.length ? intersection(bound) : undefined
+    }
+
+    /** What a `require(...)` gives, where the host knows the file. */
+    private requiredType(expr: CallExpression): Type | undefined {
+        const { callee } = expr
+        if (!this.options.resolveRequire || callee.type !== "Identifier" || callee.name !== "require") return undefined
+        const binding = getBinding(this.scopes, callee)
+        // A `require` of the file's own is any function.
+        if (binding && binding.kind !== "global") return undefined
+        return this.options.resolveRequire(expr)
     }
 
     /** `super(...)` — the base constructor, run on the instance being built. */
@@ -12776,6 +12920,19 @@ const libraryNames = new WeakMap<Program, Set<string>>()
 function namesDeclaredIn(program: Program): Set<string> {
     const known = libraryNames.get(program)
     if (known) return known
+    const names = typeNamesDeclaredIn(program)
+    for (const stmt of program.body.statements) {
+        if (stmt.type !== "ImportStatement") continue
+        for (const s of stmt.specifiers) names.add(s.local.name)
+        if (stmt.defaultImport) names.add(stmt.defaultImport.name)
+        if (stmt.namespaceImport) names.add(stmt.namespaceImport.name)
+    }
+    libraryNames.set(program, names)
+    return names
+}
+
+/** `namesDeclaredIn` without what is imported. */
+function typeNamesDeclaredIn(program: Program): Set<string> {
     const names = new Set<string>()
     for (const stmt of program.body.statements) {
         const declaration = stmt.type === "ExportStatement" || stmt.type === "ExportDefaultStatement"
@@ -12785,13 +12942,7 @@ function namesDeclaredIn(program: Program): Set<string> {
         else if (declaration.type === "ExportTypeAliasStatement") names.add(declaration.alias.name.name)
         else if (declaration.type === "DeclareClassStatement") names.add(declaration.name.name)
         else if (declaration.type === "ClassDeclaration" && declaration.name) names.add(declaration.name.name)
-        else if (stmt.type === "ImportStatement") {
-            for (const s of stmt.specifiers) names.add(s.local.name)
-            if (stmt.defaultImport) names.add(stmt.defaultImport.name)
-            if (stmt.namespaceImport) names.add(stmt.namespaceImport.name)
-        }
     }
-    libraryNames.set(program, names)
     return names
 }
 
@@ -12808,8 +12959,13 @@ const sharedClassesByLib = new WeakMap<Program, SharedClasses[]>()
 /** The store of resolved library classes this analysis may use — or
  *  `undefined` when it must resolve its own. A file that declares a name one
  *  of the libraries also declares changes what that library's classes mean,
- *  so it gets no share of theirs. */
-function shareableClasses(libs: readonly Program[], program: Program): SharedClasses | undefined {
+ *  so it gets no share of theirs. An import that is only a value there —
+ *  a function called `Tween` — declares no type, which `importsType` says. */
+function shareableClasses(
+    libs: readonly Program[],
+    program: Program,
+    importsType: (name: string) => boolean,
+): SharedClasses | undefined {
     // A library that names no type has no say in what a class means: the
     // `declare script: ...` each file of a sourcemap gets is a new program per
     // file, and counting it would give every file a store of its own.
@@ -12818,7 +12974,8 @@ function shareableClasses(libs: readonly Program[], program: Program): SharedCla
     const mine = namesDeclaredIn(program)
     // A file names a few types, a library thousands: looked up that way round.
     for (const name of mine) {
-        for (const lib of typed) if (namesDeclaredIn(lib).has(name)) return undefined
+        if (!typed.some(lib => namesDeclaredIn(lib).has(name))) continue
+        if (typeNamesDeclaredIn(program).has(name) || importsType(name)) return undefined
     }
     const last = typed[typed.length - 1]
     const stores = sharedClassesByLib.get(last) ?? []

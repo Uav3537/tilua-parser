@@ -141,7 +141,13 @@ const TS_SPELLINGS: readonly [written: string, meant: string, kind: "Keyword" | 
 ]
 
 const OperatorSet: ReadonlySet<string> = new Set(Operators)
-const SortedSymbols = [...Operators, ...Punctuators].sort((a, b) => b.length - a.length)
+/** The symbols that start with each character, longest first. */
+const SymbolsByFirst = new Map<string, string[]>()
+for (const symbol of [...Operators, ...Punctuators].sort((a, b) => b.length - a.length)) {
+    const same = SymbolsByFirst.get(symbol[0])
+    if (same) same.push(symbol)
+    else SymbolsByFirst.set(symbol[0], [symbol])
+}
 
 export class LexError extends Error {
     constructor(message: string, public line: number, public column: number) {
@@ -639,7 +645,7 @@ export function tokenize(source: string, options: TokenizeOptions = {}): Token[]
         const startLine = line
         const startColumn = column
 
-        for (const sym of SortedSymbols) {
+        for (const sym of SymbolsByFirst.get(source[cursor]) ?? []) {
             if (source.startsWith(sym, cursor)) {
                 for (let i = 0; i < sym.length; i++) advance()
                 if (OperatorSet.has(sym)) {

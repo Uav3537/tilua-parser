@@ -8,7 +8,7 @@
 import { join, resolve, sep } from "node:path"
 import {
     findConfig, loadConfig, resolveTypeLibraries, libraryModuleIndex, libraryGlobals, isModuleLibrary, resolveModulePath, importExpressions, libraryDeclarations, nodeHost,
-    parse, parseWithRecovery, analyzeScopes, unusedNames, analyzeTypes, analyzeModule, formatType, typeKey, withoutAliasName, applyDirectives, TYPECHECK_DEFAULTS,
+    parse, parseWithRecovery, analyzeScopes, unusedNames, analyzeTypes, analyzeModule, moduleValue, formatType, typeKey, withoutAliasName, applyDirectives, TYPECHECK_DEFAULTS,
     type Docs, type ProjectHost, type ModuleExports, type GenericForStatement,
     luauString, escapeLuauString, isLuauName, isIdentifier, withoutNil, isFunctionType, isInstanceOf, returnsTuple,
     union, difference, literal, unknownType, numberType, nilType, PRELUDE_SOURCE,
@@ -300,6 +300,13 @@ const rel = (path: string | undefined): string | undefined =>
     check("paths: the longest matching prefix wins", resolved("@shared/special/thing"), "src/special/thing.tilua")
     check("paths: neither relative nor aliased resolves to nothing", resolved("somewhere"), undefined)
 }
+{
+    const h = host({ "a.tilua": "", "b.tilua": "", "b.luau": "", "c.luau": "", "d/init.luau": "" })
+    const resolved = (luau: boolean) => ["./b", "./b.luau", "./c", "./c.luau", "./d"].map(specifier =>
+        rel(resolveModulePath(join(ROOT, "a.tilua"), specifier, undefined, h, { luau })))
+    check("paths: Luau modules, when asked for", resolved(true), ["b.tilua", "b.luau", "c.luau", "c.luau", "d/init.luau"])
+    check("paths: and not otherwise", resolved(false), ["b.tilua", null, null, null, null])
+}
 
 // --- libraries' declarations ---------------------------------------------
 // The parts of the type system the Roblox tree is made of are the parser's;
@@ -316,6 +323,50 @@ const rel = (path: string | undefined): string | undefined =>
         }
         check("libraries: a `script` does not cost a file the shared classes",
             part("declare script: Shared") === part("declare script: string"), true)
+    }
+    // An import named like a library's class costs a file the shared classes
+    // only when it is a type: a value of that name changes no class.
+    {
+        const classes = parse("declare class Shared { Name: string }\ndeclare class Named { Of: Shared }")
+        const exportsOf = (text: string): ModuleExports => {
+            const program = parse(text)
+            return analyzeModule(program, analyzeScopes(program), { libs: [classes] }).exports
+        }
+        const shared = (from: string, imports = "{ Named }") => {
+            const program = parse(`import ${imports} from "./m"\nconst x: Shared = nil as any`)
+            const scopes = analyzeScopes(program)
+            const module = exportsOf(from)
+            return analyzeTypes(program, scopes, { libs: [classes], resolveModule: () => module }).aliases.get("Shared")
+        }
+        const plain = shared("export const other = 1", "{ other }")
+        check("libraries: a value imported by a class's name leaves the classes shared",
+            shared("export function Named(): number { return 1 }") === plain, true)
+        check("libraries: a type or a class imported by it does not", [
+            shared("export type Named = number") === plain,
+            shared("export class Named { x: number = 1 }") === plain,
+        ], [false, false])
+    }
+    // A callback whose result no type parameter is in is read once its
+    // parameters are known; one whose result does say something still says it.
+    {
+        const lib = parse([
+            "declare function each<T>(list: T[], callback: (item: T) => void): T",
+            "declare function map<T, U>(list: T[], callback: (item: T) => U): U",
+        ].join("\n"))
+        const program = parse([
+            "const a: string = each([1], item => { const s: string = item })",
+            "const b: string = map([1], item => item)",
+            "const c: string = each([1], x => { each([true], y => { const s: string = y }) })",
+        ].join("\n"))
+        const scopes = analyzeScopes(program, { builtinGlobals: ["each", "map"] })
+        check("inference: a callback's body and its result are both read",
+            analyzeTypes(program, scopes, { libs: [lib] }).diagnostics.map(d => d.message), [
+                "Type '1' is not assignable to 'string'",
+                "Type '1' is not assignable to 'string'",
+                "Type '1' is not assignable to 'string'",
+                "Type 'true' is not assignable to 'string'",
+                "Type '1' is not assignable to 'string'",
+            ])
     }
     // A local read from a function in its own initializer: the function runs
     // later, when the local holds what the initializer gave it.
@@ -7077,6 +7128,23 @@ function g() {
     const names = ["import { a } from \"./m\"", "const b = 1", "type T = number", "export function f(p: number, _q: number) {}", "const _c = 1"]
     check("noUnusedLocals", both("noUnusedLocals", ...names), [["1-1 a", "2-2 b", "3-3 T"], []])
     check("noUnusedParameters", both("noUnusedParameters", ...names, "export const g = ({ k }: { k: number }) => 1"), [["4-4 p", "6-6 k"], []])
+}
+
+{
+    /** What `n` is, with a `require` of any module giving `{ a: 1 }`. */
+    const typeOfN = (code: string): string | undefined => {
+        const program = parse(code)
+        const scopes = analyzeScopes(program)
+        const source = parse("export const a = 1")
+        const { exports } = analyzeModule(source, analyzeScopes(source))
+        const { bindingType } = analyzeTypes(program, scopes, {
+            resolveRequire: call => (call.arguments[0].type === "StringLiteral" ? moduleValue(exports) : undefined),
+        })
+        const found = [...scopes.bindings.values()].find(b => b.name === "n")
+        return found && formatType(bindingType.get(found.id)!)
+    }
+    check("resolveRequire: what a require gives", ["const n = require(\"./m\").a", "const n = require(1)", "function require(s: string): string { return s }\nconst n = require(\"./m\")"].map(typeOfN),
+        ["1", "unknown", "string"])
 }
 
 for (const failure of failures) console.log(`FAIL ${failure}`)

@@ -1547,6 +1547,8 @@ analyzeTypes(program, scopes, {
   typechecks: { … },          // the config's `typechecks`; the same for every module of a project
   resolveModule: specifier => exportsOfThatFile,
                               // what an `import` sees; without it imports are `any`
+  resolveRequire: call => moduleValue(exportsOfThatFile),
+                              // what a `require(...)` gives; `undefined` leaves it as declared
 })
 ```
 

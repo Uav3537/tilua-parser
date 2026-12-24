@@ -16,7 +16,7 @@ export type {
     LoweringPlugin, LuaSyntax, MethodCall, MethodLowering, GlobalCall, GlobalValue, ImportCall, ImportValue, CallLowering, CallSite, ArgumentInfo,
     PluginContext, EntryExports, EntryExportsLowering, FilesLayout, FilesAnswer, FilesOutput, FilesProblem,
 } from "./lowering"
-export { moduleCandidates, resolveModulePath, importExpressions } from "./modules"
+export { moduleCandidates, resolveModulePath, importExpressions, type ModuleOptions } from "./modules"
 export {
     libraryDeclarations, type DeclarationsPlugin, type DeclarationsContext, type DeclarationsAnswer, type LibraryDeclarations,
 } from "./declarations"

@@ -66,6 +66,8 @@ export function readDirectives(comments: readonly SourceComment[], tokens: reado
 
 /** The directives of `source`, for a caller that parsed it some other way. */
 export function directivesOf(source: string): Directives {
+    // Most files have none, and need no second tokenizing to say so.
+    if (!source.includes("@tilua-")) return { nocheck: false, all: [] }
     const comments: SourceComment[] = []
     const errors: LexError[] = []
     const tokens = tokenize(source, { errors, comments })

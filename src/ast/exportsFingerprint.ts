@@ -32,8 +32,7 @@ export function classesOf(libs: readonly Program[]): Set<string> {
  *
  * Something too big to be worth comparing gives `undefined`.
  */
-export function exportsFingerprint(exports: ModuleExports, libraryClasses: ReadonlySet<string>): string | undefined {
-    const LIMIT = 200_000
+export function exportsFingerprint(exports: ModuleExports, libraryClasses: ReadonlySet<string>, limit = 200_000): string | undefined {
     const out: string[] = []
     const ids = new Map<object, number>()
     const expanding = new Set<string>()
@@ -43,7 +42,7 @@ export function exportsFingerprint(exports: ModuleExports, libraryClasses: Reado
         return id
     }
     const write = (value: unknown): boolean => {
-        if (out.length > LIMIT) return false
+        if (out.length > limit) return false
         if (value === null || typeof value !== "object") {
             out.push(typeof value === "function" ? "fn" : value === undefined ? "u" : JSON.stringify(value))
             return true
@@ -80,6 +79,9 @@ export function exportsFingerprint(exports: ModuleExports, libraryClasses: Reado
         if (record.kind === "genericRef" && record.origin) {
             const ref = record as unknown as GenericRefType
             const key = `${idOf(ref.origin!)}:${ref.name}`
+            // How its parameters compare is said by the alias, not by what it
+            // expands to.
+            out.push(JSON.stringify(ref.origin!.variances?.(ref.name)) ?? "")
             out.push(`R:${ref.name}<`)
             if (!write(ref.typeArguments)) return false
             out.push(">")

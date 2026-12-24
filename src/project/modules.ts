@@ -17,13 +17,21 @@ import { nodeHost, type ProjectHost } from "./host"
 /** Every file `specifier` could mean from `fromFile`, in the order they are
  *  tried. A resolver that caches should watch all of them: creating an earlier
  *  candidate changes what the import means. */
-export function moduleCandidates(fromFile: string, specifier: string, config?: TiluaConfig): string[] {
+export function moduleCandidates(fromFile: string, specifier: string, config?: TiluaConfig, options: ModuleOptions = {}): string[] {
     const bases = specifier.startsWith("./") || specifier.startsWith("../")
         ? [resolve(dirname(fromFile), specifier)]
         : config ? aliasTargets(config, specifier) : []
-    return bases.flatMap(base => (base.endsWith(".tilua")
-        ? [base]
-        : [`${base}.tilua`, `${base}.d.tilua`, join(base, "index.tilua"), join(base, "init.tilua")]))
+    return bases.flatMap(base => {
+        if (base.endsWith(".tilua") || options.luau && /\.luau?$/.test(base)) return [base]
+        const tilua = [`${base}.tilua`, `${base}.d.tilua`, join(base, "index.tilua"), join(base, "init.tilua")]
+        // After all of tilua's: a build may write its `x.luau` beside `x.tilua`.
+        return options.luau ? [...tilua, `${base}.luau`, `${base}.lua`, join(base, "init.luau"), join(base, "init.lua")] : tilua
+    })
+}
+
+export interface ModuleOptions {
+    /** Look for Luau modules too, for a caller that can read their types. */
+    luau?: boolean
 }
 
 /** The file `specifier` names from `fromFile`, if it exists. */
@@ -32,8 +40,9 @@ export function resolveModulePath(
     specifier: string,
     config?: TiluaConfig,
     host: ProjectHost = nodeHost,
+    options?: ModuleOptions,
 ): string | undefined {
-    return moduleCandidates(fromFile, specifier, config).find(path => host.readFile(path) !== undefined)
+    return moduleCandidates(fromFile, specifier, config, options).find(path => host.readFile(path) !== undefined)
 }
 
 function aliasTargets(config: TiluaConfig, specifier: string): string[] {
@@ -72,8 +81,8 @@ export function importExpressions(program: Program): ImportExpression[] {
         if (Array.isArray(value)) return void value.forEach(visit)
         const record = value as Record<string, unknown>
         if (record.type === "ImportExpression") out.push(value as ImportExpression)
-        for (const [key, child] of Object.entries(record)) {
-            if (key !== "line" && key !== "column") visit(child)
+        for (const key in record) {
+            if (key !== "line" && key !== "column") visit(record[key])
         }
     }
     visit(program.body)
