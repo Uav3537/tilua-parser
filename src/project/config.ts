@@ -69,6 +69,12 @@ export interface TiluaConfig {
      *  One line cannot be mapped back to the project's, so it goes without
      *  the line map. The compiler's to act on. `false` unless set. */
     readonly minify: boolean
+    /** Where the compiler keeps what a build found for the next one, absolute.
+     *  The compiler's own place for it unless set. */
+    readonly cacheDir: string | undefined
+    /** How many caches the compiler keeps there, one for each entry and kind
+     *  of build. The compiler's own number unless set. */
+    readonly cacheLimit: number | undefined
     /** The checks beyond the usual ones, each on or off. One the config does
      *  not name is as `TYPECHECK_DEFAULTS` has it. For `analyzeTypes`'s
      *  option of the same name. */
@@ -142,8 +148,8 @@ export function findConfig(file: string, host: ProjectHost = nodeHost): ConfigLo
 
 /** The options every project has. A type library may declare more. */
 export const CONFIG_OPTIONS = [
-    "types", "paths", "baseUrl", "type", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify",
-    "typechecks",
+    "types", "paths", "baseUrl", "type", "output", "rootDir", "outDir", "noLib", "treeShaking", "lineMap", "indent", "minify", "cacheDir",
+    "cacheLimit", "typechecks",
 ] as const
 const OUTPUTS = ["single", "chunks", "files"] as const
 const BUILD_TYPES = ["developing", "production"] as const
@@ -274,6 +280,19 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
         else problem("minify", "'minify' must be true or false")
     }
 
+    let cacheDir: string | undefined
+    if (options.cacheDir !== undefined) {
+        if (typeof options.cacheDir === "string" && options.cacheDir) cacheDir = resolve(directory, options.cacheDir)
+        else problem("cacheDir", "'cacheDir' must be a path string, such as \".tilua/cache\"")
+    }
+
+    let cacheLimit: number | undefined
+    if (options.cacheLimit !== undefined) {
+        const value = options.cacheLimit
+        if (typeof value === "number" && Number.isInteger(value) && value >= 1) cacheLimit = value
+        else problem("cacheLimit", "'cacheLimit' must be a whole number, 1 or more")
+    }
+
     const typechecks = { ...TYPECHECK_DEFAULTS }
     if (options.typechecks !== undefined) {
         const value = options.typechecks
@@ -295,7 +314,7 @@ export function loadConfig(path: string, host: ProjectHost = nodeHost): { config
     return {
         config: {
             path: file, directory, source, types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap,
-            indent, minify, typechecks, libraryOptions,
+            indent, minify, cacheDir, cacheLimit, typechecks, libraryOptions,
         },
         problems,
     }

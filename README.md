@@ -188,6 +188,9 @@ npm i -D @tilua-types/roblox        # Luau + Roblox
   Which Lua the output is written for is no option: it is Lua any Lua runs,
   and a type library says what more its Lua has (`"luau"`). A config that
   still sets `target` is told so.
+- **`cacheDir`** — the compiler's: the folder it keeps what a build found in,
+  from the config's folder. The parser only checks and resolves it.
+- **`cacheLimit`** — the compiler's too: how many of those it keeps, `1` or more.
 
 | function | does |
 |---|---|

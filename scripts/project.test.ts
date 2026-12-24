@@ -200,7 +200,7 @@ const rel = (path: string | undefined): string | undefined =>
     ], [[
         "'typed' must be true or false (an option of '@tilua-types/opts')",
         "'mode' must be one of: \"fast\", \"safe\" (an option of '@tilua-types/opts')",
-        "Unknown option 'other'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, typechecks, typed, mode, level",
+        "Unknown option 'other'. Options are: types, paths, baseUrl, type, output, rootDir, outDir, noLib, treeShaking, lineMap, indent, minify, cacheDir, cacheLimit, typechecks, typed, mode, level",
     ], [{ typed: true, mode: "fast", level: undefined }]])
 
     const buildType = (type?: unknown) => {
@@ -210,6 +210,23 @@ const rel = (path: string | undefined): string | undefined =>
     check("type: production unless the config says developing", [buildType(), buildType("developing"), buildType("production"), buildType("dev")], [
         ["production", []], ["developing", []], ["production", []],
         ["production", ["'type' must be one of: developing, production"]],
+    ])
+
+    const cacheDir = (value?: unknown) => {
+        const { config, problems } = loadConfig(join(ROOT, "tilua.config.json"), host({ "tilua.config.json": JSON.stringify({ cacheDir: value }) }))
+        return [config?.cacheDir, problems.map(p => p.message)]
+    }
+    check("cacheDir: from the config's folder, and none unless set", [cacheDir(), cacheDir(".tilua/cache"), cacheDir(1), cacheDir("")], [
+        [undefined, []], [join(ROOT, ".tilua/cache"), []],
+        ...[1, 2].map(() => [undefined, ["'cacheDir' must be a path string, such as \".tilua/cache\""]]),
+    ])
+
+    const cacheLimit = (value?: unknown) => {
+        const { config, problems } = loadConfig(join(ROOT, "tilua.config.json"), host({ "tilua.config.json": JSON.stringify({ cacheLimit: value }) }))
+        return [config?.cacheLimit, problems.map(p => p.message)]
+    }
+    check("cacheLimit: a whole number, and none unless set", [cacheLimit(), cacheLimit(1), cacheLimit(0), cacheLimit(1.5), cacheLimit("8")], [
+        [undefined, []], [1, []], ...[1, 2, 3].map(() => [undefined, ["'cacheLimit' must be a whole number, 1 or more"]]),
     ])
 
     // A package lowers once, after what it depends on, in whatever order the

@@ -152,7 +152,16 @@ type Reached = "types" | "dependency" | "import"
  * libraries the project depends on — or imports: `imports` are the names the
  * project's files import that are no file of its own (`"zod"`).
  */
-export function resolveTypeLibraries(config: TiluaConfig, host: ProjectHost = nodeHost, imports: Iterable<string> = []): TypeLibraries {
+export function resolveTypeLibraries(config: TiluaConfig, from: ProjectHost = nodeHost, imports: Iterable<string> = []): TypeLibraries {
+    // The same package.json and definitions are asked for time and again.
+    const texts = new Map<string, string | undefined>()
+    const host: ProjectHost = {
+        ...from,
+        readFile(path) {
+            if (!texts.has(path)) texts.set(path, from.readFile(path))
+            return texts.get(path)
+        },
+    }
     const files: string[] = []
     const lowerings: (Omit<LoweringModule, "options"> & { directory: string })[] = []
     const declarationModules: (Omit<DeclarationsModule, "options"> & { directory: string })[] = []
